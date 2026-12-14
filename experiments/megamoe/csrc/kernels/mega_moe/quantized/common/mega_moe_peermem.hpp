@@ -123,6 +123,26 @@ HOST_DEVICE bool UseDecodeRailRouting(const MegaMoeOptimizedTilingData* t)
            t->blockAivNum > CalcServerNum(t->epWorldSize);
 }
 
+// Dense rows for exactly the two-destination AIV1 path. No change
+// to window sizes. All sources use the same fixed-width launch shape.
+__aicore__ inline bool FlashDenseCounts(const MegaMoeOptimizedTilingData* t)
+{
+    return t->epWorldSize == 64U && t->aicNum == 32U && t->blockAivNum == 64U &&
+           t->h == 5120U && t->hiddenDim == 4608U && t->topK == 6U && t->sharedExpertNum == 1U &&
+           (t->moeExpertPerRank == 6U || t->moeExpertPerRank == 7U) && t->variableTokenCounts == 0U &&
+           t->bs > 256U && t->bs <= 1024U && t->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4 &&
+           !UsesCountEpochInputReady(true, t->bs);
+}
+
+__aicore__ inline bool FlashCompactPair(const MegaMoeOptimizedTilingData* t)
+{
+    return t->epWorldSize == 64U && t->aicNum == 32U && t->blockAivNum == 64U &&
+        t->h == 5120U && t->hiddenDim == 4608U && t->topK == 6U && t->sharedExpertNum == 1U &&
+        (t->moeExpertPerRank == 6U || t->moeExpertPerRank == 7U) && t->variableTokenCounts == 0U &&
+        t->bs > 0U && t->bs <= 256U && t->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4 &&
+        UseDecodeRailRouting(t);
+}
+
 // Host buffer budgeting and device UB binding must use the same relay bound.
 HOST_DEVICE uint32_t CalcSendMaskExpertCapacity(const MegaMoeOptimizedTilingData* t, uint32_t routeCores)
 {

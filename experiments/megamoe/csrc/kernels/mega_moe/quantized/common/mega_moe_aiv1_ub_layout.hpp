@@ -7,7 +7,9 @@
 
 namespace MegaMoeOptimizedImpl {
 struct Aiv1ResidentUbLayout {
-    static constexpr uint32_t ActivationRows = 64U;
+    // Double the activation row span to amortize the UB events for
+    // Flash. Both the launch check and the kernel consume this layout.
+    static constexpr uint32_t ActivationRows = 128U;
     static constexpr uint32_t ActivationColumns = 256U;
     static constexpr uint32_t ActivationBytes =
         ActivationRows * ActivationColumns * 2U * 2U + ActivationRows * 32U + ActivationRows * ActivationColumns / 32U;
