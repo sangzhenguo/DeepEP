@@ -150,12 +150,59 @@ private:
         Combine,
     };
     DispatchAsyncState dispatchAsync_{};
+#if defined(EP64_FIRST_EXPERT)
+    bool sentFirstTile_ = false;
+
+    // Experiment J: expert zero starts at row zero. Use the same epoch and
+    // count encoding as LoadMteExpertCounts. Nothing may reuse the input
+    // window before the normal full count table and final handshake.
+    __aicore__ inline void DispatchExpertZero()
+    {
+        if constexpr (g_coreType == AIC) return;
+        if (GetSubBlockIdx() != 1U || computeReplay_) return;
+        const auto* t = params_.tilingData;
+        const bool compact = FlashCompactPair(t);
+        if (!compact && !FlashDenseCounts(t)) return;
+        const uint32_t stride = compact ? CalcMteExpertCountRankStride(commonConfig_.moeExpertPerRank)
+                                        : commonConfig_.moeExpertPerRank;
+        auto* epoch = reinterpret_cast<__gm__ int32_t*>(params_.peermemInfo.rankSyncInWorldPtr +
+                                                        RANK_SYNC_COUNTER_OFFSET_BYTES);
+        const uint32_t expected = (ReadGmByPassDCache(epoch) & 0x7FU) | 0x80U;
+        auto* wire = reinterpret_cast<__gm__ int32_t*>(params_.peermemInfo.expertCountRecvPtr);
+        uint32_t rows = 0U;
+        for (uint32_t peer = 0U; peer < 64U; ++peer) {
+            uint32_t word;
+            do {
+                word = static_cast<uint32_t>(ReadGmByPassDCache(wire + peer * stride));
+            } while ((word >> 24U) != expected);
+            if (compact && tokenDispatchConfig_.bufferConfig.routeItemsPerBatch >= 512)
+                tokenDispatchScratch_.validTopkIndexTensor.SetValue(peer * stride, static_cast<int32_t>(word));
+            const uint32_t count = word & 0xFFFFFFU;
+            rows += compact && (count & 0x800000U) ? 1U + ((count >> 22U) & 1U) : count;
+            tokenDispatchScratch_.cumsumInfoTensor.SetValue(peer, static_cast<int32_t>(rows));
+        }
+        if (rows > tokenDispatchConfig_.maxOutputSize) rows = tokenDispatchConfig_.maxOutputSize;
+        if (rows == 0U) return;
+        const uint32_t first = rows < GMM1_TILE_M ? rows : GMM1_TILE_M;
+        PipeBarrier<PIPE_ALL>();
+        DispatchExpertSlice<ActivationType, QuantScaleOutType, GMM1_TILE_M, false>(
+            tokenDispatchConfig_, commonConfig_, gmmExecutionConfig_.blockJob, syncWorkspaceLayout_, params_,
+            g_winRankAddr_, tokenDispatchScratch_, ExpertSlice{0U, 0U, first, 0U});
+        // The full table reload aliases the dispatch staging area.
+        PipeBarrier<PIPE_ALL>();
+        sentFirstTile_ = true;
+        timer_.FlashProbe(2, first);
+    }
+#endif
     uint32_t combineRowSequence_ = 0U;
     // Reserve two positions of the first four-group wave on all
     // cursors. This only changes the split point, never the row origin,
     // GEMM owner, readiness count or credit accounting.
     __aicore__ inline uint32_t LeadGroupBias() const
     {
+#if defined(EP64_NO_BIAS)
+        return 0U;
+#endif
         return mGroupsPerWave_ == 4U && !computeReplay_ &&
             commonConfig_.worldSize == 64U && commonConfig_.tokenHiddenDim == 5120U &&
             commonConfig_.tokenNum > 256U && commonConfig_.tokenNum <= 512U &&
@@ -182,7 +229,9 @@ private:
         // owner order so its remainder avoids the shared projection's head.
         // Both the FIX producer and the completion cursor use this mapping.
         if (commonConfig_.moeExpertPerRank == 7U && bs > 256U && bs <= 512U) {
+#if !defined(EP64_NO_REVERSE)
             reverseDown_ = true;
+#endif
             return;
         }
         const auto policy = SelectSharedExpertPolicy(true, 1U, bs);
@@ -190,6 +239,9 @@ private:
                                                         : commonConfig_.gmm1OutputDim / ACTIVATION_N_HALF;
         const uint32_t sharedTiles = GetMGroupCountForRows(bs, GMM1_TILE_M) *
             Ops::Base::CeilDiv(cols, policy.gmm1TileN);
+#if defined(EP64_NO_ORIGINS)
+        return;
+#endif
         firstG1_ = sharedTiles % 32U;
         if (bs > 256U) {
             groups = 0U;
@@ -243,6 +295,9 @@ private:
                     params_.workspaceInfo.gmm2MmadResPtr, a, b-a, a, combineRowSequence_);
                 continue;
             }
+#if defined(EP64_PROBE) && !defined(EP64_NO_BATCH)
+            if (timer_.Enabled() && b - a >= 4U) timer_.FlashProbe(3, 1);
+#endif
             // One batch per destination, with at most sixteen 64-byte descriptors.
             // Reuse the staging area that the scalar route reader leaves untouched.
             aclshmemx_submit_state_t batch{};
@@ -255,7 +310,11 @@ private:
                     CombineImpl::GetCombineDstRowIndex(CombineImpl::LoadGmCombineTokenRoute(params_, row), params_);
                 auto dst = params_.peermemInfo.combineSendPtr + flat * bytes;
                 auto src = params_.workspaceInfo.gmm2MmadResPtr + static_cast<uint64_t>(row) * bytes;
+#if defined(EP64_NO_BATCH)
+                if (true) {
+#else
                 if (b - a < 4U) {
+#endif
                     aclshmemx_udma_qp_put_nbi<uint8_t,PIPE_S,FlashPutRO>(dst,src,nullptr,bytes,peer,0U,0U);
                 } else if (row + 1U == b || (row - a) % 16U == 15U) {
                     aclshmemx_udma_qp_put_nbi<uint8_t,PIPE_MTE3,FlashPutRO>(
@@ -279,6 +338,11 @@ private:
     // same capped expert ends as the GM count table consumed by AIC/AIV0.
     __aicore__ inline ExpertTokenRange PlanAivRange(uint32_t capacity, uint32_t& used, ExpertTokenPosition pos)
     {
+#if defined(EP64_NO_PREFIX)
+        return PlanNextExpertTokenRangeInWave<GMM1_TILE_M>(
+            params_.workspaceInfo.expertRevTokenNumsPtr, countWorkspace_, commonConfig_.moeExpertPerRank,
+            capacity, used, pos);
+#endif
         if (computeReplay_ || commonConfig_.tokenNum > 256U || commonConfig_.worldSize != 64U || commonConfig_.tokenHiddenDim != 5120U ||
             (commonConfig_.moeExpertPerRank != 6U && commonConfig_.moeExpertPerRank != 7U)) {
             return PlanNextExpertTokenRangeInWave<GMM1_TILE_M>(
@@ -306,6 +370,9 @@ private:
     // AIC, AIV0, FIX and Combine must use the same 256-aligned boundary.
     __aicore__ inline bool CutLastProjection(uint32_t expert, uint32_t rows) const
     {
+#if defined(EP64_NO_SPLIT)
+        return false;
+#endif
         return rows > GMM1_TILE_M && (commonConfig_.tokenNum <= 512U ?
             commonConfig_.moeExpertPerRank == 6U : expert + 2U >= commonConfig_.moeExpertPerRank) &&
             !computeReplay_ && commonConfig_.worldSize == 64U && commonConfig_.tokenHiddenDim == 5120U &&
@@ -418,12 +485,17 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Dispatc
     }
     // Publish the leading M tile as soon as its own stores complete, while retaining
     // the full wave for compute and activation scheduling.
+#if defined(EP64_NO_FIRST_TILE)
+    const uint32_t issueLimit = mGroupsPerWave_;
+#else
     const uint32_t issueLimit = commonConfig_.worldSize == 64U && commonConfig_.tokenHiddenDim == 5120U &&
         commonConfig_.tokenNum > 256U && commonConfig_.tokenNum <= 1024U && position.globalTokenIndex == 0
         && sharedExpertNum_ == 1U && params_.tilingData->topK == 6U
         ? waveMGroupCount + 1U : mGroupsPerWave_;
+#endif
     ExpertTokenRange range = PlanAivRange(issueLimit,
         waveMGroupCount, position);
+#if !defined(EP64_NO_WAVE)
     // Decode: partition one wave, not each tiny expert. The range helper still publishes
     // ready for each owned expert after its MTE3 completes. Other AIV1 work stays in wave order.
     if (commonConfig_.worldSize == 64U && commonConfig_.tokenNum <= 256U &&
@@ -442,6 +514,7 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Dispatc
         position = range.end;
         return;
     }
+#endif
     if (range.end.globalTokenIndex > range.begin.globalTokenIndex) {
         const ExpertSlice slice{range.begin.expertIdx, range.begin.tokenIndexInExpert,
                                 static_cast<uint32_t>(range.end.globalTokenIndex - range.begin.globalTokenIndex),
@@ -706,8 +779,15 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
         dispatch.expertIdx = commonConfig_.moeExpertPerRank;
     }
     uint32_t dispatchGroups = LeadGroupBias();
+#if defined(EP64_FIRST_EXPERT)
+    if (sentFirstTile_) {
+        dispatch = PlanAivRange(dispatchGroups + 1U, dispatchGroups, dispatch).end;
+    }
+#endif
+#if !defined(EP64_NO_EARLY_ISSUE)
     // Start the first transfer before walking the activation and completion queues.
-    if (!computeReplay_ && commonConfig_.worldSize == 64U && commonConfig_.tokenNum <= 256U &&
+    if (dispatchGroups < mGroupsPerWave_ && !computeReplay_ && commonConfig_.worldSize == 64U &&
+        commonConfig_.tokenNum <= 256U &&
         params_.tilingData->topK == 6U && sharedExpertNum_ == 1U) {
         DispatchNextExpertSlice(dispatch, dispatchGroups, 0U);
         if (dispatchGroups == LeadingDispatchGroups() && dispatchGroups < mGroupsPerWave_ &&
@@ -717,11 +797,13 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
     }
     // Launch the leading copy before walking unrelated consumer cursors.
     // Keep the existing pending descriptor and retire only after the stores.
-    if (!computeReplay_ && commonConfig_.worldSize == 64U && commonConfig_.tokenNum > 256U &&
+    if (dispatchGroups < mGroupsPerWave_ && !computeReplay_ && commonConfig_.worldSize == 64U &&
+        commonConfig_.tokenNum > 256U &&
         commonConfig_.tokenNum <= 1024U && commonConfig_.tokenHiddenDim == 5120U &&
         params_.tilingData->topK == 6U && sharedExpertNum_ == 1U) {
         DispatchNextExpertSlice(dispatch, dispatchGroups, 0U);
     }
+#endif
     AivTaskCursor activation{}, combine{};
     activation.mGroups = combine.mGroups = LeadGroupBias();
     activation.startBlockIdx = firstG1_;
@@ -774,9 +856,13 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
             progressed = true;
         }
         if (!shared.done && !shared.sharedStorePending &&
+#if defined(EP64_NO_DEFER_STORE)
+            TryRunSharedExpertActivation(shared, false)) {
+#else
             TryRunSharedExpertActivation(shared, hasActivation && commonConfig_.worldSize == 64U &&
                 commonConfig_.tokenHiddenDim == 5120U && commonConfig_.tokenNum > 256U &&
                 commonConfig_.tokenNum <= 1024U && sharedExpertNum_ == 1U && params_.tilingData->topK == 6U)) {
+#endif
             progressed = true;
         }
         const bool hasDispatch = dispatchAsync_.pending || dispatch.expertIdx < commonConfig_.moeExpertPerRank;
@@ -886,8 +972,18 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
     DispatchBuffInit();
 #if ACLSHMEM_UDMA_SUPPORTED
     if constexpr (g_coreType == AIV) {
+#if !defined(EP64_NO_UDMA)
         this->peerExport_ = !computeReplay_ && UsePeerPut() && params_.tilingData->blockAivNum == 64U;
+#endif
     }
+#endif
+#if defined(EP64_PROBE)
+    if constexpr (g_coreType == AIV) {
+        if (GetSubBlockIdx() == 1U) timer_.FlashProbe(0, this->peerExport_ ? 2 : 1);
+    }
+#endif
+#if defined(EP64_FIRST_EXPERT)
+    DispatchExpertZero();
 #endif
     uint32_t groupsMod32 = 0U;
     if (!computeReplay_) {
@@ -1030,7 +1126,9 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
         params_.tilingData->hiddenDim == 4608U && params_.tilingData->topK == 6U &&
         !params_.tilingData->variableTokenCounts && gmmExecutionConfig_.blockJob.totalJobs == 32U &&
         (commonConfig_.moeExpertPerRank == 6U || commonConfig_.moeExpertPerRank == 7U)) {
+#if !defined(EP64_NO_ORIGINS)
         this->sharedDownStart_ = gmm2StartBlockIdx;
+#endif
     }
     timer_.SetWave(OptimizedAscendTimer::NO_WAVE);
 }

@@ -100,6 +100,9 @@ protected:
     __aicore__ inline void ProcessInputPreparationStage();
     __aicore__ inline bool ReuseSharedInput() const
     {
+#if defined(EP64_NO_REUSE)
+        return false;
+#endif
         return ENABLE_A8W4 && params_.inputScaleGmAddr != nullptr && sharedExpertNum_ == 1U &&
             commonConfig_.worldSize == 64U && commonConfig_.tokenHiddenDim == 5120U &&
             params_.tilingData->hiddenDim == 4608U && params_.tilingData->topK == 6U &&
@@ -136,6 +139,9 @@ protected:
     // producer lines in groups, resuming only at unconfirmed lines.
     __aicore__ inline bool SharedLinesReady(__gm__ int32_t* flags, uint32_t& confirmed)
     {
+#if defined(EP64_NO_FLAG_GROUP)
+        confirmed = 0U;
+#else
         while (confirmed + 4U <= blockNum_) {
             auto* base = flags + confirmed * INT_CACHELINE;
             const int32_t a = ReadGmByPassDCache(base);
@@ -145,6 +151,7 @@ protected:
             if (a < 1 || b < 1 || c < 1 || d < 1) return false;
             confirmed += 4U;
         }
+#endif
         while (confirmed < blockNum_) {
             if (ReadGmByPassDCache(flags + confirmed * INT_CACHELINE) < 1) return false;
             ++confirmed;
@@ -680,6 +687,11 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessSharedExpertTail
         if constexpr (g_coreType == AIC) {
             // Includes the deferred final routed GMM2 wave and cores without any owned tiles.
             SyncFuncStatic<HardEvent::FIX_S, SYNC_EVENT_ID0>();
+#if defined(EP64_AIV_WRITEBACK)
+        } else if (GetSubBlockIdx() != 0U) {
+            PipeBarrier<PIPE_ALL>();
+            SharedGmm2AivCompletion::InitConsumer();
+#endif
         }
 
         if constexpr (g_coreType == AIC || COMBINE_NO_QUANT != COMBINE_NO_QUANT) {
@@ -698,6 +710,9 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessSharedExpertTail
         // Non-quantized AIV0 enters the weight prologue directly after the previous
         // prologue drains. Existing AIC/AIV0 credits protect L1 reuse without a GM gate.
         ProcessSharedExpertGmm2();
+#if defined(EP64_AIV_WRITEBACK)
+        if constexpr (g_coreType == AIC) SharedGmm2AivCompletion::DrainProducer();
+#endif
     }
 }
 
@@ -713,7 +728,11 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessSharedExpertGmm2
     GmmRuntimeState runtimeState{startBlockIdx, vecSetSyncCom, gmm2PingPongIdx_};
     GMMAddrInfo gmmAddrInfo{};
     // FIX publishes each shared tile directly to GM before the readiness counter advances.
+#if defined(EP64_AIV_WRITEBACK)
+    constexpr bool aivWriteback = ENABLE_A8W4;
+#else
     constexpr bool aivWriteback = false;
+#endif
     for (uint32_t sharedExpertIdx = 0U; sharedExpertIdx < sharedExpertNum_; ++sharedExpertIdx) {
         UpdateSharedExpertGmm2GlobalBuffer<ActivationQuantOutType, SharedWeightType, QuantScaleOutType, GMM1_TILE_M>(
             commonConfig_, gmmExecutionConfig_, params_.workspaceInfo, sharedWeightTensorListAddrs_, gmmAddrInfo,
@@ -918,6 +937,52 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessOutputStage()
         ProcessSharedExpertGmm2();
     }
 
+#if defined(EP64_EARLY_REDUCE) && defined(__DAV_C310__) && defined(DEEPEP_MEGAMOE_S1_FUSED_UNPERMUTE)
+    // One non-blocking pass. A bit is set only after the fused path accepted
+    // the token. Keep the original per-peer barrier and epoch update below.
+    uint32_t earlyMask = 0U;
+    if constexpr (g_coreType == AIV && Std::IsSame<TopkWeightsType, float>::value) {
+        if (peerExport_) {
+            const auto& job = tokenUnpermuteConfig_.job;
+            const auto range = TilingByJobContext(commonConfig_.tokenNum, job.jobIndex, job.totalJobs, 1U);
+            auto* epoch = reinterpret_cast<__gm__ int32_t*>(params_.peermemInfo.rankSyncInWorldPtr +
+                RANK_SYNC_COUNTER_OFFSET_BYTES + static_cast<uint64_t>(aivJob_.jobIndex) * RANK_SYNC_COUNTER_SLOT_BYTES);
+            const int32_t next = ReadGmByPassDCache(epoch) + 1;
+            auto* flags = reinterpret_cast<__gm__ int32_t*>(params_.peermemInfo.rankSyncInWorldPtr);
+            auto* ids = reinterpret_cast<__gm__ int32_t*>(params_.expertIdxGmAddr);
+            auto* shared = reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.sharedExpertGmm2TileCounterPtr);
+            const auto policy = SelectSharedExpertPolicy(true, 1U, commonConfig_.tokenNum);
+            const int32_t expected = Ops::Base::CeilDiv(commonConfig_.tokenHiddenDim, policy.gmm2TileN);
+            for (uint32_t i = 0; i < range.count && i < 32U; ++i) {
+                const uint32_t token = range.start + i;
+                if (ReadGmByPassDCache(GetCombineSyncCounterAddress(shared, token / GMM1_TILE_M)) != expected)
+                    continue;
+                bool ready = true;
+                for (uint32_t k = 0; k < 6U; ++k) {
+                    const uint32_t id = static_cast<uint32_t>(ReadGmByPassDCache(ids + token * 6U + k));
+                    const uint32_t peer = id / commonConfig_.moeExpertPerRank;
+                    if (peer >= 64U || ReadGmByPassDCache(flags + peer * INT_CACHELINE) != next) {
+                        ready = false;
+                        break;
+                    }
+                }
+                if (ready) earlyMask |= 1U << i;
+            }
+            if (earlyMask != 0U) {
+                PipeBarrier<PIPE_ALL>();
+                auto buffers = InitTokenUnpermuteBuffers();
+                GlobalTensor<bfloat16_t> src, out;
+                src.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params_.peermemInfo.combineSendPtr));
+                src.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+                out.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(params_.y2GmAddr));
+                if (!TryFusedTokenUnpermute<true, GMM1_TILE_M>(commonConfig_, params_, tokenUnpermuteScratch_,
+                                                               buffers, range, src, out, ~earlyMask)) earlyMask = 0U;
+                PipeBarrier<PIPE_ALL>();
+            }
+            timer_.FlashProbe(1, earlyMask);
+        }
+    }
+#endif
     // 阶段 5：所有 rank 完成 Combine 结果发送后，AIV 执行输出聚合。
     if constexpr (g_coreType == AIV) {
         exceptionDump_.UpdateStage(MegaMoeOptimizedImpl::Stage::CROSS_RANK_SYNC_OUTPUT);
@@ -941,7 +1006,11 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessOutputStage()
         MegaMoeUnpermuteBufferConfig unpermuteBufferConfig = InitTokenUnpermuteBuffers();
         timer_.Start(OptimizedAscendTimer::AIV_UNPERMUTE);
         UnpermuteTokens<COMBINE_NO_QUANT, TopkWeightsType, false, GMM1_TILE_M>(
-            tokenUnpermuteConfig_, commonConfig_, params_, tokenUnpermuteScratch_, unpermuteBufferConfig);
+            tokenUnpermuteConfig_, commonConfig_, params_, tokenUnpermuteScratch_, unpermuteBufferConfig
+#if defined(EP64_EARLY_REDUCE) && defined(__DAV_C310__) && defined(DEEPEP_MEGAMOE_S1_FUSED_UNPERMUTE)
+            , earlyMask
+#endif
+        );
         timer_.End(OptimizedAscendTimer::AIV_UNPERMUTE);
     }
 }
@@ -1000,13 +1069,25 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessWave(Derived& de
     }
 
 
+#if defined(EP64_SERIAL_ROUTE)
+    const bool serialRoute = FlashDirectCountEpoch(params_) || FlashRouteAfterReset(params_);
+    if (serialRoute) {
+        ProcessInputRouteHandshake();
+        PipeBarrier<PIPE_ALL>();
+        SyncAll<false>();
+    }
+#endif
     int32_t gmm1TileReadySequence = 0;
     if (sharedExpertNum_ > 0U) {
         // W4：AIC/AIV0 做共享 GMM1；AIV1 提前返回，继续路由/Dispatch。
         exceptionDump_.UpdateStage(MegaMoeOptimizedImpl::Stage::SHARED_EXPERT_GMM1);
         ProcessSharedExpertGmm1(gmm1TileReadySequence);
     }
+#if defined(EP64_SERIAL_ROUTE)
+    if (!serialRoute) ProcessInputRouteHandshake();
+#else
     ProcessInputRouteHandshake();
+#endif
 
     if constexpr (ENABLE_A8W4) {
         derived.ProcessMoeExpertStages(gmm1TileReadySequence);
@@ -1018,8 +1099,13 @@ __aicore__ inline void MegaMoe<TemplateMegaMoeTypeFunc>::ProcessWave(Derived& de
         ProcessSharedExpertTail();
     }
     if constexpr (ENABLE_A8W4) derived.RetireOwnQueue();
-    ProcessOutputStage();
+#if defined(EP64_EARLY_QUIET)
     if constexpr (ENABLE_A8W4) derived.FinishPeerSends();
+#endif
+    ProcessOutputStage();
+#if !defined(EP64_EARLY_QUIET)
+    if constexpr (ENABLE_A8W4) derived.FinishPeerSends();
+#endif
 
     SetCtrlSpr<OVERFLOW_MODE_CTRL, OVERFLOW_MODE_CTRL>(oriOverflowMode);
     exceptionDump_.UpdateStage(MegaMoeOptimizedImpl::Stage::COMPLETE);

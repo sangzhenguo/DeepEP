@@ -4,6 +4,7 @@
 """Installed-package accuracy/performance runner. Launch with torchrun, not st/run.sh."""
 
 import argparse
+import hashlib
 from datetime import datetime, timezone
 from importlib.resources import files
 import json
@@ -20,7 +21,9 @@ def load_config(name, bs_values=None):
         path = files(__package__).joinpath("configs", name + ".json")
     config = json.loads(path.read_text(encoding="utf-8"))
     required = {"schema_version", "model", "bs_values", "warmup", "iters", "seed"}
-    supported = required | {"alignment", "shared_weight_bits"}
+    supported = required | {"alignment", "shared_weight_bits", "activation_clamp"}
+    if config.get("activation_clamp") not in (None, 10.0):
+        raise ValueError("Flash hard-clamp benchmark supports 10 or no clamp")
     if not required <= set(config) <= supported or config["schema_version"] != 1:
         raise ValueError("Invalid config schema; see the packaged smoke.json")
     config.setdefault("shared_weight_bits", 8)
@@ -105,6 +108,7 @@ def accuracy(
         total_tokens=bs,
         check_tokens=check_tokens,
         golden_path=str(cache_path(golden_dir, spec, rank)),
+        output_sha256=hashlib.sha256(actual.tobytes()).hexdigest(),
         counts_equal=bool(np.array_equal(counts.cpu().numpy(), expected_local)),
         policy="cpu_mixed_error",
         reference="cached_numpy_quantization_aware_not_bitwise",
@@ -299,6 +303,7 @@ def run(args, config, group):
                 *prepared,
                 buffer,
                 cumulative_local_expert_recv_stats=stats,
+                activation_clamp=config.get("activation_clamp"),
                 x=activation,
                 timer=timer,
                 **shared_kwargs,
@@ -325,6 +330,11 @@ def run(args, config, group):
             call()
         torch.npu.synchronize()
         group.barrier(f"warmup BS={bs}")
+        variant = os.environ.get("DEEPEP_EP64_EXPECT")
+        if variant:
+            from .ep64_probe import check_run
+
+            check_run(variant, buffer, bs, call, group, rank, case)
         if args.mode == "accuracy":
             stats = torch.full((model["num_experts"] // world,), 7, dtype=torch.int32, device="npu")
             call(stats=stats)

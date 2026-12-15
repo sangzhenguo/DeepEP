@@ -92,9 +92,12 @@ def make_weights(experts, hidden, intermediate, seed, *, weight_bits=4):
     return tuple(result)
 
 
-def expert_forward(x, w1, w2):
+def expert_forward(x, w1, w2, *, activation_clamp=None):
     first = bf16(x @ w1.T)
     gate, up = np.split(first, 2, axis=-1)
+    if activation_clamp is not None:
+        gate = np.minimum(gate, activation_clamp)
+        up = np.clip(up, -activation_clamp, activation_clamp)
     activated = bf16(gate / (1 + np.exp(np.clip(-gate, -80, 80))) * up)
     quantized = dequantize_input(*quantize_input(activated))
     return bf16(quantized @ w2.T)

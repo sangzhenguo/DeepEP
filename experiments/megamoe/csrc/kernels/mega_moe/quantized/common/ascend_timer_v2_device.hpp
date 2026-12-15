@@ -62,6 +62,16 @@ public:
         return timerAddr_ != nullptr && coreId_ >= 0 && coreId_ < OptimizedAscendTimer::N_CORE_COUNT;
     }
 
+#if defined(EP64_PROBE)
+    // Only diagnostic launches write into the unused per-core alignment padding.
+    __aicore__ inline void FlashProbe(int index, int64_t value) const
+    {
+        static_assert(OptimizedAscendTimer::N_TIMING_COUNTER_PER_CORE_ALIGN >=
+                      OptimizedAscendTimer::N_TIMING_COUNTER_PER_CORE + 4);
+        if (Enabled()) WriteValue(countersBase_ + OptimizedAscendTimer::N_TIMING_COUNTER_PER_CORE + index, value);
+    }
+#endif
+
     __aicore__ inline bool DynamicEnabled() const
     {
         return Enabled() && coreId_ < DynamicTraceGroups * 3 && (TraceAiv0 || coreId_ % 3 != 1);

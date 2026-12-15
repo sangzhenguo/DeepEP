@@ -257,7 +257,11 @@ __aicore__ inline void IssuePeerTokenCopies(const TokenDispatchConfig& context, 
     }
     for (int32_t issueIdx = 0; issueIdx < copyNum; ++issueIdx) {
         const uint32_t keep = params.tilingData->topkWeightsPrefetch != 0U ? bufferCount - 1U :
+#if defined(EP64_KEEP)
+                              (bufferCount > EP64_KEEP ? EP64_KEEP : bufferCount - 1U);
+#else
                               (bufferCount > 1 ? 1U : 0U);
+#endif
         FlushDispatchRows<ActivationType, QuantScaleType, TopkWeightsPrefetch>(
             context, params, scratch, progress, keep);
         int32_t issueBufferIdx = progress.issuedRows % bufferCount;

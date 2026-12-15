@@ -642,8 +642,13 @@ __aicore__ inline bool TryRelayCompactRoutes(const MoeStageCommonConfig& common,
     for (int32_t ownedIdx = 0; ownedIdx < ownedExpertNum; ++ownedIdx) {
         const int32_t routeCount = scratch.sendCntAccTensor.GetValue(ownedIdx);
         if constexpr (Local) {
+#if defined(EP64_NO_INLINE)
+            // Preserve routing ownership and epoch; always send a separate index list.
+            scratch.sendCntAccTensor.SetValue(ownedIdx, static_cast<int32_t>(epochWord | static_cast<uint32_t>(routeCount)));
+#else
             if (routeCount == 0 || routeCount > 2)
                 scratch.sendCntAccTensor.SetValue(ownedIdx, static_cast<int32_t>(epochWord | static_cast<uint32_t>(routeCount)));
+#endif
         }
         if (routeCount == 0) {
             continue;
@@ -651,6 +656,7 @@ __aicore__ inline bool TryRelayCompactRoutes(const MoeStageCommonConfig& common,
         // Epoch remains in bits 31:24. Bit 23 selects the inline
         // representation, bit 22 selects one or two 11-bit positions.
         if constexpr (Local) {
+#if !defined(EP64_NO_INLINE)
             if (routeCount == 1 || routeCount == 2) {
                 const uint32_t off = static_cast<uint32_t>(ownedIdx) * routeStrideItems;
                 uint32_t word = 0x800000U | static_cast<uint32_t>(routeTensor.GetValue(off));
@@ -660,6 +666,7 @@ __aicore__ inline bool TryRelayCompactRoutes(const MoeStageCommonConfig& common,
                 scratch.sendCntAccTensor.SetValue(ownedIdx, static_cast<int32_t>(word | epochWord));
                 continue;
             }
+#endif
         }
         const uint32_t globalExpertId = static_cast<uint32_t>(ownedExpertBegin + ownedIdx);
         const uint64_t dstOffset =

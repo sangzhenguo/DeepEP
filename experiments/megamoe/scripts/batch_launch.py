@@ -10,7 +10,7 @@ import ipaddress
 import json
 import math
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shlex
 import signal
@@ -39,6 +39,8 @@ def select_hosts(config, ep, master=None):
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ep-size", type=int, choices=(32, 64, 128), default=64)
+    parser.add_argument("--ep64-variant", help="Build a named, isolated Flash EP64 experiment")
+    parser.add_argument("--ep64-experts", type=int, choices=(384, 448), default=384)
     parser.add_argument("--hosts-file", type=Path, required=True, help="User-owned JSON with hosts and optional master")
     parser.add_argument("--master-ip")
     parser.add_argument("--shared-code", type=Path, default=Path(os.environ.get("SHARED_CODE", ROOT)))
@@ -83,6 +85,17 @@ def make_plan(args):
     if not config_path.is_file():
         config_path = root / "experiments/megamoe/python/deep_ep_experimental/megamoe/configs" / (args.config + ".json")
     config = json.loads(config_path.read_text(encoding="utf-8"))
+    if args.ep64_variant:
+        from ep64_variants import VARIANTS
+
+        if args.ep64_variant not in VARIANTS or args.ep_size != 64 or args.skip_build:
+            raise ValueError("Use an EP64 variant with a fresh build or an explicit matching --wheel")
+        if args.mode == "perf" and not (args.measure_timer or args.prepare_only):
+            raise ValueError("EP64 perf requires --measure-timer")
+        config = dict(schema_version=1, seed=1234, warmup=10, iters=30, shared_weight_bits=8,
+                      activation_clamp=10.0, bs_values=[32, 64, 128, 256, 512, 1024],
+                      model=dict(hidden=5120, intermediate_hidden=2304, num_experts=args.ep64_experts,
+                                 num_topk=6, num_shared_experts=1))
     if args.bs_values is not None:
         config["bs_values"] = [int(value) for value in args.bs_values.split(",")]
     batches = config["bs_values"]
@@ -113,11 +126,12 @@ def make_plan(args):
     if missing:
         raise ValueError("Set remote environment explicitly: " + ", ".join(missing))
     for name in ("CONDA_BASE", "ASCEND_ENV"):
-        if not Path(environment[name]).is_absolute():
+        if not PurePosixPath(environment[name]).is_absolute():
             raise ValueError(f"{name} must be an absolute path on each remote host")
     wheel = str(args.wheel.resolve(strict=True)) if args.wheel else None
     return dict(
         root=str(root),
+        ep64_variant=args.ep64_variant,
         hosts=hosts,
         config=config,
         input=args.input,
@@ -144,7 +158,7 @@ def remote_script(plan, run_dir, rank, stage, bs=None):
     q = shlex.quote
     command = '"$PYTHON" -I ' + shlex.join(
         [
-            str(Path(plan["root"]) / "experiments/megamoe/scripts/batch_node.py"),
+            str(PurePosixPath(plan["root"]) / "experiments/megamoe/scripts/batch_node.py"),
             stage,
             "--run-dir",
             str(run_dir),
@@ -472,7 +486,10 @@ def main(argv=None):
             if plan["parse_timer"]:
                 print("[TIMER] Parsing master ranks 0-7 automatically; per-rank JSON only, no global merge", flush=True)
                 call("parse", ranks=[0])
+        (run_dir / "success.json").write_text(json.dumps({"run_id": tag, "prepared_only": args.prepare_only}),
+                                                encoding="utf-8")
         print(f"[DONE] {'prepared' if args.prepare_only else 'all nodes completed'}: {run_dir}", flush=True)
+        return run_dir
 
 
 def interrupt(*_):

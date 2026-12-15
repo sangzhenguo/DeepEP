@@ -279,7 +279,8 @@ template <bool HasSharedOutput, uint32_t Gmm1TileM>
 __aicore__ inline bool TryFusedTokenUnpermute(const MoeStageCommonConfig& common, const Params& params,
                                               TokenUnpermuteScratch& scratch,
                                               const MegaMoeUnpermuteBufferConfig& buffers, const WorkRange& range,
-                                              const GlobalTensor<bfloat16_t>& input, GlobalTensor<bfloat16_t>& output)
+                                              const GlobalTensor<bfloat16_t>& input, GlobalTensor<bfloat16_t>& output,
+                                              uint32_t skipMask = 0U)
 {
     const uint32_t prefixBytes = (buffers.inputBufferCount + 1U) * (buffers.bf16SlotElementCount * sizeof(bfloat16_t) +
                                                                     buffers.fp32SlotElementCount * sizeof(float));
@@ -307,6 +308,9 @@ __aicore__ inline bool TryFusedTokenUnpermute(const MoeStageCommonConfig& common
         const uint32_t count = Min(static_cast<uint32_t>(buffers.tokensPerBatch), range.count - batch);
         LoadTokenUnpermuteWeights<float>(common, params, scratch, range.start, batch, count);
         for (uint32_t local = 0; local < count; ++local) {
+#if defined(EP64_EARLY_REDUCE)
+            if (batch + local < 32U && (skipMask & (1U << (batch + local)))) continue;
+#endif
             const uint64_t token = range.start + batch + local;
             if constexpr (HasSharedOutput) {
                 const uint32_t group = token / Gmm1TileM;
@@ -357,7 +361,7 @@ __aicore__ inline bool TryFusedTokenUnpermute(const MoeStageCommonConfig& common
 template <uint8_t CombineMode, typename TopkWeightsType, bool TopkWeightsPrefetch, uint32_t Gmm1TileM>
 __aicore__ inline void UnpermuteTokens(const TokenUnpermuteConfig& context, const MoeStageCommonConfig& common,
                                        const Params& params, TokenUnpermuteScratch& scratch,
-                                       const MegaMoeUnpermuteBufferConfig& bufferConfig)
+                                       const MegaMoeUnpermuteBufferConfig& bufferConfig, uint32_t skipMask = 0U)
 {
     if constexpr (g_coreType == AIC) {
         return;
@@ -385,7 +389,8 @@ __aicore__ inline void UnpermuteTokens(const TokenUnpermuteConfig& context, cons
         }
 #if defined(DEEPEP_MEGAMOE_S1_FUSED_UNPERMUTE)
         if (common.sharedExpertNum == 1U && TryFusedTokenUnpermute<true, Gmm1TileM>(
-                                                common, params, scratch, bufferConfig, tokenRange, expandedX, output)) {
+                                                common, params, scratch, bufferConfig, tokenRange, expandedX, output,
+                                                skipMask)) {
             return;
         }
 #endif

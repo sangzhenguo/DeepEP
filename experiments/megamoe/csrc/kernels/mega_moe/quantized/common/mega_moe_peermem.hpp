@@ -127,6 +127,9 @@ HOST_DEVICE bool UseDecodeRailRouting(const MegaMoeOptimizedTilingData* t)
 // to window sizes. All sources use the same fixed-width launch shape.
 __aicore__ inline bool FlashDenseCounts(const MegaMoeOptimizedTilingData* t)
 {
+#if defined(EP64_NO_DENSE)
+    return false;
+#endif
     return t->epWorldSize == 64U && t->aicNum == 32U && t->blockAivNum == 64U &&
            t->h == 5120U && t->hiddenDim == 4608U && t->topK == 6U && t->sharedExpertNum == 1U &&
            (t->moeExpertPerRank == 6U || t->moeExpertPerRank == 7U) && t->variableTokenCounts == 0U &&

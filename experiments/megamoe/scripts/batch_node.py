@@ -131,6 +131,12 @@ def main(argv=None):
     run_dir, rank = args.run_dir.resolve(strict=True), args.node_rank
     plan = read_json(run_dir / "launch.json")
     root = Path(plan["root"])
+    variant = plan.get("ep64_variant")
+    if variant:
+        os.environ["DEEPEP_MEGAMOE_BACKEND"] = "auto"
+        os.environ["DEEPEP_MEGAMOE_RESOURCE_MODE"] = "dedicated"
+        os.environ.pop("DEEPEP_MEGAMOE_URMA_CLOS", None)
+        os.environ["DEEPEP_EP64_EXPECT"] = variant
     if not 0 <= rank < len(plan["hosts"]) or run_dir.name != plan["run_id"]:
         raise ValueError("Run identity/rank mismatch; verify the shared mount")
     sys.path.insert(0, str(root / "scripts"))
@@ -212,9 +218,17 @@ with open(sys.argv[1], "w") as f:
             os.environ.update(DEEPEP_BUILD_MEGAMOE="ON", DEEPEP_MEGAMOE_TIMER="ON")
             from build import build
 
-            wheel = build(root)
+            wheel = build(root, ep64_variant=variant)
+        if variant:
+            from ep64_variants import META
+
+            with zipfile.ZipFile(wheel) as archive:
+                stamp = json.loads(archive.read(META))
+            if stamp["variant"] != variant or stamp["commit"] != git("rev-parse", "HEAD"):
+                raise RuntimeError("Wrong EP64 wheel variant or checkout commit")
+            write_json(run_dir / "ep64_build.json", stamp)
         info = wheel_info(wheel)
-        if not info["megamoe"]["enabled"] or (plan["timer"] and not info["megamoe"]["timer"]):
+        if not info["megamoe"]["enabled"] or ((plan["timer"] or plan.get("measure_timer")) and not info["megamoe"]["timer"]):
             raise ValueError("Selected wheel does not support the requested MegaMoE/timer mode")
         if info["cann"] != {"version": cann["Version"], "timestamp": cann.get("timestamp", "unknown")}:
             raise ValueError("Selected wheel was built with a different CANN build")

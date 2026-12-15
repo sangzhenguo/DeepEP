@@ -298,6 +298,9 @@ protected:
     // retain the AIV0 expansion and existing BFull/BEmpty protocol.
     __aicore__ inline bool NativeSharedB() const
     {
+#if defined(EP64_NO_NATIVE_B)
+        return false;
+#endif
         return !IsGmm2 && !PACKED_WEIGHT && !AivWriteback &&
                ((config_.k == 5120U && config_.n == 4608U) ||
                 (config_.k == 2304U && config_.n == 5120U));

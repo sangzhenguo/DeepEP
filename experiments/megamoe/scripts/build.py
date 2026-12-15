@@ -19,7 +19,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from build_shmem import cann_version, prepare  # noqa: E402
 
 
-def build(root=ROOT, *, rebuild_shmem=False):
+def build(root=ROOT, *, rebuild_shmem=False, ep64_variant=None):
     root = Path(root).resolve()
     if platform.system() != "Linux" or sys.version_info < (3, 11):
         raise RuntimeError("Build requires Linux and Python >= 3.11")
@@ -87,7 +87,11 @@ def build(root=ROOT, *, rebuild_shmem=False):
     build_configuration(env)
     (root / "dist").mkdir(exist_ok=True)
     wheel_dir = Path(tempfile.mkdtemp(prefix="build-", dir=root / "dist"))
-    run([sys.executable, "-m", "pip", "wheel", ".", "--no-build-isolation", "--no-deps", "-w", str(wheel_dir)])
+    from ep64_variants import staged_sources
+
+    with staged_sources(root, ep64_variant) as source:
+        run([sys.executable, "-m", "pip", "wheel", ".", "--no-build-isolation", "--no-deps", "-w", str(wheel_dir)],
+            cwd=source)
     wheels = list(wheel_dir.glob("ascend_deepep-*.whl"))
     if len(wheels) != 1:
         raise RuntimeError(f"Expected exactly one ascend-deepep wheel in {wheel_dir}, found {len(wheels)}")

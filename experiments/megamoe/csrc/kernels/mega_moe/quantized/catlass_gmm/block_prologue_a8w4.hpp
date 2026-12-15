@@ -300,7 +300,12 @@ public:
         AscendC::Reg::RegTensor<int8_t> wLoad;
         AscendC::Reg::RegTensor<int8_t> wShl;
         AscendC::Reg::RegTensor<int8_t> wShr1;
+#if defined(EP64_CAST_GROUP)
+        static_assert(EP64_CAST_GROUP == 4 || EP64_CAST_GROUP == 8);
+        AscendC::Reg::RegTensor<int8_t> converted[EP64_CAST_GROUP];
+#else
         AscendC::Reg::RegTensor<int8_t> wAnd;
+#endif
 
         AscendC::Reg::MaskReg preg = AscendC::Reg::CreateMask<uint8_t, AscendC::Reg::MaskPattern::ALL>();
         AscendC::Reg::MaskReg pregVsel = AscendC::Reg::CreateMask<uint16_t, AscendC::Reg::MaskPattern::ALL>();
@@ -314,7 +319,15 @@ public:
 
         for (uint16_t loopKIdx = 0; loopKIdx < params.loopKNum; ++loopKIdx) {
             for (uint16_t panelIdx = 0; panelIdx < params.nRealSizeAlign / 128U; ++panelIdx) {
+#if defined(EP64_CAST_GROUP)
+                for (uint16_t base = 0; base < 16U; base += EP64_CAST_GROUP) {
+#pragma unroll
+                    for (uint16_t i = 0; i < EP64_CAST_GROUP; ++i) {
+                        const uint16_t vectorIdx = base + i;
+                        auto& wAnd = converted[i];
+#else
                 for (uint16_t vectorIdx = 0; vectorIdx < 16U; ++vectorIdx) {
+#endif
                     // DIST_US_B8 load mode expands each packed B4 byte into lane-aligned B8 slots.
                     // Packed B4 address offset (bytes) = logical element index >> 1.
                     AscendC::Reg::AddrReg aregWeightB8In = AscendC::Reg::CreateAddrReg<uint8_t>(
@@ -326,6 +339,13 @@ public:
                     AscendC::Reg::ShiftLeft(wShl, wLoad, wShlReg, preg);
                     AscendC::Reg::ShiftRight(wShr1, wShl, wShrReg, preg);
                     AscendC::Reg::And(wAnd, wShr1, wAndReg, preg);
+#if defined(EP64_CAST_GROUP)
+                    }
+#pragma unroll
+                    for (uint16_t i = 0; i < EP64_CAST_GROUP; ++i) {
+                        const uint16_t vectorIdx = base + i;
+                        auto& wAnd = converted[i];
+#endif
 
                     AscendC::Reg::AddrReg aregWeightB8Out = AscendC::Reg::CreateAddrReg<uint8_t>(
                         loopKIdx, params.loopKDstStride, panelIdx, 16U * params.innerDstStride, vectorIdx,
@@ -333,6 +353,9 @@ public:
                     AscendC::Reg::StoreAlign<uint8_t, AscendC::Reg::StoreDist::DIST_NORM_B8>(
                         (__ubuf__ uint8_t*&)params.weightOutUbAddr, (AscendC::Reg::RegTensor<uint8_t>&)wAnd,
                         aregWeightB8Out, preg);
+#if defined(EP64_CAST_GROUP)
+                    }
+#endif
                 }
             }
         }
