@@ -1,5 +1,7 @@
 # Flash MegaMoE 八机逐项验证手册
 
+查看[历次实测与判断变化](docs/ep64/README.md)。完成一轮后，按[记录模板](docs/ep64/TEMPLATE.md)新增目录，保留当时的依据、未覆盖项和下一轮要解决的问题。
+
 **正式验证用 `--suite smoke --bs 32,512` 起步。** 它比较上游和同事整版的两档 Flash 输入，并默认复测仓库已有的 6 个适用用例，检查其他模型和大批量是否变慢。先看 [性能回归判定](#15-原有用例的性能回归判定)。需要快速检查安装时加 `--flash-only`，该次没有回归结论。建议在空闲集群和独立 Conda 环境执行，脚本会在八台机器上安装测试包。
 
 本分支 [perf/ep64-flash-ablation](https://github.com/sangzhenguo/DeepEP/tree/perf/ep64-flash-ablation) 测试昇腾 950 上的 MegaMoE 融合推理。一次调用完成输入分发、专家计算、结果回传和加权求和。EP64 表示模型的专家分布在 64 张卡上。每卡一个进程，进程编号称为 rank。BS 表示**每张卡**本次处理的 token 行数，一行是一个输入位置的 5120 个特征。这里没有改动独立的 ElasticBuffer 通信接口。
