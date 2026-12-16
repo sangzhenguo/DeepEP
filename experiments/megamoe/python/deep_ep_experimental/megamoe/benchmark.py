@@ -334,7 +334,7 @@ def run(args, config, group):
         if variant:
             from .ep64_probe import check_run
 
-            check_run(variant, buffer, bs, call, group, rank, case)
+            check_run(variant, buffer, bs, call, group, rank, case, model)
         if args.mode == "accuracy":
             stats = torch.full((model["num_experts"] // world,), 7, dtype=torch.int32, device="npu")
             call(stats=stats)

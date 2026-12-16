@@ -1,6 +1,6 @@
 # Flash MegaMoE 八机逐项验证手册
 
-**第一次只跑 `--suite smoke --bs 32,512`。** 用两个有代表性的输入规模验证上游和同事整版，检查 64 张卡的精度、回传路径和耗时。随后每组只改一个因素，判断哪项优化值得保留。建议在空闲测试集群和独立 Conda 环境执行，脚本会在八台机器上安装测试包。
+**正式验证用 `--suite smoke --bs 32,512` 起步。** 它比较上游和同事整版的两档 Flash 输入，并默认复测仓库已有的 6 个适用用例，检查其他模型和大批量是否变慢。先看 [性能回归判定](#15-原有用例的性能回归判定)。需要快速检查安装时加 `--flash-only`，该次没有回归结论。建议在空闲集群和独立 Conda 环境执行，脚本会在八台机器上安装测试包。
 
 本分支 [perf/ep64-flash-ablation](https://github.com/sangzhenguo/DeepEP/tree/perf/ep64-flash-ablation) 测试昇腾 950 上的 MegaMoE 融合推理。一次调用完成输入分发、专家计算、结果回传和加权求和。EP64 表示模型的专家分布在 64 张卡上。每卡一个进程，进程编号称为 rank。BS 表示**每张卡**本次处理的 token 行数，一行是一个输入位置的 5120 个特征。这里没有改动独立的 ElasticBuffer 通信接口。
 
@@ -74,9 +74,49 @@ python "$EP64" --hosts-file "$HOSTS_FILE" --suite smoke --experts 384 --bs 32,51
 3. 精度通过后，使用同一 wheel 做性能测量。会再执行环境检查和安装，不会为同一版本重新编译。单独做一次开计时诊断以检查真实设备路径。要求全卡使用 `mte_optimized` 融合程序。是否使用 UDMA 回传由设备端另行记录。
 4. 任何编译失败、超时、精度失败、缺失 rank 或路径检查失败都会停止后续运行。已完成的实验保留。应看到 `[ACCURACY OVERALL] PASS`、`[EP64]` 和 `[CSV]`。每轮结束会更新汇总表。
 
+### 1.5 原有用例的性能回归判定
+
+**保留优化的条件是目标场景有收益，同时原有用例没有大范围变慢。** 性能回归测试把相同输入在改动前、改动后的执行耗时逐项对比，防止小批量提速掩盖其他场景退化。每个候选版本都与同一轮实测的 `upstream` 比较。若选了 `full`，其他候选还会和它独立比较，两个对照分别判定。关闭某项优化的对照版若失败，说明这个对照版本变慢，结合基线判断是否保留原优化。
+
+[测试入口](scripts/ep64.py) 默认自动加入一次 `upstream`。每个版本构建一次，Flash 和原有模型复用相同安装包。所有用例先跑全量精度，再测每轮 64 卡最慢值的分位数。回归测试按[仓库原始配置](python/deep_ep_experimental/megamoe/configs/)读取模型、专家数量、每卡输入行数和种子，不强制 Flash 的激活截断值。回归组固定均衡路由，沿用本次 `--input`，变体之间统一采用第 4.3 节的配对计时方法。`--routing`、`--experts`、`--bs` 和 `--trace` 只改变 Flash 组。
+
+| 原始模型 | 输入宽度 / 中间宽度 | 共享专家 | 每卡 BS | 覆盖内容 |
+|---|---|---:|---|---|
+| `deepseek_v4_pro` | 7168 / 3072 | 0 | 96、4096 | 去掉共享专家后的执行路径 |
+| `deepseek_v4_pro_shared1` | 7168 / 3072 | 1 | 96、4096 | 同一宽度下的共享专家路径 |
+| `deepseek_v4_1` | 5120 / 2304 | 1 | 8192、12288 | 超出 Flash 小批量优化范围的大输入 |
+
+这 6 项各有一票。即使 BS 都为 96，两个 Pro 模型也分开统计。第一次完整测试会生成大输入的 CPU 参考数据，请预留时间、设备显存和磁盘空间。每个版本增加 3 组模型共 6 次多机启动流程，每组精度和性能各一次，每次按组中 BS 逐个启动任务。若资源不足，请先看节点日志，不能因机器无法跑完而记为通过。
+
+**未覆盖项在计划和报告中逐项列明。** `model_1` 有 352 个专家，`smoke.json` 有 8 个专家，均无法均分给 64 张卡，分别涉及 1 档和 3 档 BS。`deepseek_v4_1` 的 BS16384 仅 FP8 输入和六路 BF16 输出就需要 1,090,519,040 字节，超过[当前通信区的 1 GiB 上限](../../csrc/runtime/session.hpp)，[另一套通信后端](csrc/plan_urma.cpp) 当前仅支持 4、8、16 卡。脚本保留原始形状，不把改小的输入算成原用例通过。本检查覆盖本分支改动的量化融合推理，独立通信和训练用例有各自的测试入口。
+
+**判定规则可调。** 仓库的[持续集成说明](../../docs/ci.md)没有给出统一性能阈值。这里先用以下实验默认值。P50 是典型耗时的中位数，P95 表示 95% 的样本耗时不超过该值，用于检查较慢轮次。百分比按 100 × (候选耗时 − 对照耗时) / 对照耗时计算，正值代表变慢。
+
+| 结果 | 针对同一候选与同一对照，在六项中检查 |
+|---|---|
+| PASS | 所有用例 P50 增幅均低于 5%，且 P95 增幅均低于 10% |
+| WARN | 只有一项达到 P50 增加 5% 或 P95 增加 10%，且没达到严重阈值。需要单独复测该项 |
+| FAIL | 至少两项达到上述警告线，或任意一项 P50 增加至少 10% 或 P95 增加至少 20%。同一用例两项都超线只计一次 |
+| INCOMPLETE | 缺少实测基线、候选、精度、原始样本，或运行中断、不满足比较条件。不能作通过结论 |
+
+任一对照失败，套件会先写明细，最后返回非零退出码。其他用例的提速不能抵消超限。只出现 WARN 时返回零，建议复测后再决定是否合入。可以用 `--regression-limit 3` 将 P50 警告线设为 3%，相应的 P95 警告线、P50 严重线、P95 严重线分别为 6%、6%、12%。测试前确定阈值。重算报告沿用该次计划中的阈值。
+
+```bash
+# 先确认计划，包含所有纳入和排除原因，不访问设备
+python "$EP64" --hosts-file "$HOSTS_FILE" --variants full,keep3 --bs 32,128 --plan
+
+# 同时测目标场景和六项原有用例。自动加入 upstream
+python "$EP64" --hosts-file "$HOSTS_FILE" --variants full,keep3 --bs 32,128
+
+# 只复查原有用例，适合对已筛选出来的候选做正式验收
+python "$EP64" --hosts-file "$HOSTS_FILE" --variants full,keep3 --regression-only
+```
+
+`--flash-only` 和 `--accuracy-only` 会明确输出 `NOT RUN`，不能用于声称其他模型性能未退化。直接使用底层 `batch_launch.py` 也不会自动汇总多个版本。正式验收应使用上面的 `ep64.py` 入口。
+
 ## 2. 实验版本怎么选
 
-### 2.1 版本来源和共同设置
+### 2.1 版本来源和 Flash 组设置
 
 - `upstream` 将临时副本中的 MegaMoE C++ 代码与 Python 调用接口还原到 [上游 b4adf14](https://github.com/lueelu/DeepEP/commit/b4adf14e8e5195a57b354c177830bd8cba8c5174)，保留共同测试工具。该版本的 `mega_moe/quantized` 与同事实际父提交 [03a2a4c](https://github.com/lueelu/DeepEP/commit/03a2a4c0813c96230d3fc8faa6aa09f510871a18) 内容相同。两版的其他运行时与通信依赖有差异。本实验不复刻旧整仓环境。
 - `full` 以本分支合入的 [同事 f27a5cc](https://github.com/baimangmang3/DeepEP/commit/f27a5cc26b6d2822e0c6aae8171ccd901327dbe8) 为参照，增加诊断字段。只在额外的开计时调用中读取诊断数据。每个实验的源文件和编译选项由 [ep64_variants.py](scripts/ep64_variants.py) 生成，用户的工作目录保持干净。
@@ -195,7 +235,10 @@ python "$LAUNCH" --hosts-file "$HOSTS_FILE" --ep64-variant full --ep64-experts 3
 benchmark-runs/
 ├── flash_日期_编号/
 │   ├── runs.json                  已完成的原始运行目录名，按顺序排列
-│   └── summary.csv                汇总结果，可直接用 Excel 打开
+│   ├── summary.csv                总表，按 config 和 BS 区分不同场景
+│   ├── regression_plan.json       预定版本、阈值、纳入用例与排除原因
+│   ├── regression.csv             每项耗时、P50/P95 变化、精确输出比较及原始目录
+│   └── regression.json            总判定和每个候选相对各基线的变慢项数
 └── ep64_日期_编号/
     ├── launch.json                机器、输入规模和运行参数，含内部地址
     ├── ep64_build.json            源码提交、变体与实际编译参数
@@ -273,7 +316,7 @@ python "$EP64" --report benchmark-runs/flash_实际日期_编号
 
 ```bash
 export PYTHONPATH="$PWD/experiments/megamoe/python:$PWD/experiments/megamoe/scripts:$PWD"
-python -m pytest -q experiments/megamoe/tests/{test_ep64_suite,test_launch,test_performance}.py \
+python -m pytest -q experiments/megamoe/tests/{test_ep64_suite,test_ep64_regression,test_launch,test_performance}.py \
   experiments/megamoe/tests/w4a8/{test_reference,test_golden,test_timer,test_breakdown,test_kernel_profiling}.py
 ```
 

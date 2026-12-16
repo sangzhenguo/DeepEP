@@ -61,7 +61,9 @@ def test_plan(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("ASCEND_ENV", "/opt/cann/set_env.sh")
     monkeypatch.setenv("REMOTE_USER", "tester")
     monkeypatch.setattr(ep64.batch_launch, "run_stage", lambda *a, **kw: pytest.fail("unexpected SSH"))
-    ep64.main(["--hosts-file", str(hosts), "--suite", "all", "--experts", "448", "--bs", "32,257", "--plan"])
+    ep64.main(
+        ["--hosts-file", str(hosts), "--suite", "all", "--experts", "448", "--bs", "32,257", "--flash-only", "--plan"]
+    )
     out = capsys.readouterr().out
     for name in variants.VARIANTS:
         assert out.count(f'"ep64_variant": "{name}"') == 2

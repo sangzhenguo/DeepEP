@@ -6,13 +6,13 @@ import json
 from .timer.w4a8.protocol import FIXED_NAMES, LAYOUT, MAX_DYNAMIC_ITER, N_CORE_COUNT
 
 
-def decode(words, variant, bs):
+def decode(words, variant, bs, *, flash_shape=True):
     # Each physical group has the AIC, AIV0 and AIV1 in this order.
     if len(words) != N_CORE_COUNT or any(len(row) != 4 for row in words):
         raise ValueError("Unexpected EP64 timer shape")
     owners = words[2::3]
     path_ids = {int(row[0]) for row in owners}
-    expected = 1 if variant == "no_udma" or bs > 1024 else 2
+    expected = 1 if variant == "no_udma" or bs > 1024 or not flash_shape else 2
     if path_ids != {expected}:
         raise RuntimeError(
             f"Expected path {expected} (1=MTE, 2=UDMA), observed {path_ids}. "
@@ -26,7 +26,7 @@ def decode(words, variant, bs):
     )
 
 
-def check_run(variant, buffer, bs, call, group, rank, case):
+def check_run(variant, buffer, bs, call, group, rank, case, model):
     stamp = json.loads(files(__package__).joinpath("configs", "_ep64_build.json").read_text())
     if stamp["variant"] != variant or buffer.last_launched_backend != "mte_optimized":
         raise RuntimeError(f"Wrong variant or kernel: {stamp}, {buffer.last_launched_backend}")
@@ -37,7 +37,16 @@ def check_run(variant, buffer, bs, call, group, rank, case):
         call(timer)
         start = 2 * (len(FIXED_NAMES) + len(LAYOUT.names) * MAX_DYNAMIC_ITER)
         counters = timer.reshape(-1)[: LAYOUT.timing_counters].view(N_CORE_COUNT, LAYOUT.counters_per_core)
-        diagnostic = decode(counters[:, start : start + 4].contiguous().cpu().tolist(), variant, bs)
+        flash_shape = (
+            model["hidden"] == 5120
+            and model["intermediate_hidden"] == 2304
+            and model["num_experts"] in (384, 448)
+            and model["num_topk"] == 6
+            and model["num_shared_experts"] == 1
+        )
+        diagnostic = decode(
+            counters[:, start : start + 4].contiguous().cpu().tolist(), variant, bs, flash_shape=flash_shape
+        )
     diagnostic.update(variant=variant, rank=rank, bs=bs)
     peers = group.all_gather(diagnostic, f"Flash EP64 probe BS={bs}")
     if rank == 0:

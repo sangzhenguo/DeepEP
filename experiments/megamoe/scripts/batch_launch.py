@@ -40,6 +40,7 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ep-size", type=int, choices=(32, 64, 128), default=64)
     parser.add_argument("--ep64-variant", help="Build a named, isolated Flash EP64 experiment")
+    parser.add_argument("--ep64-regression-config", help="Use the packaged EP64-compatible cases of this model")
     parser.add_argument("--ep64-experts", type=int, choices=(384, 448), default=384)
     parser.add_argument("--hosts-file", type=Path, required=True, help="User-owned JSON with hosts and optional master")
     parser.add_argument("--master-ip")
@@ -92,11 +93,18 @@ def make_plan(args):
             raise ValueError("Use an EP64 variant with a fresh build or an explicit matching --wheel")
         if args.mode == "perf" and not (args.measure_timer or args.prepare_only):
             raise ValueError("EP64 perf requires --measure-timer")
-        config = dict(schema_version=1, seed=1234, warmup=10, iters=30, shared_weight_bits=8,
-                      activation_clamp=10.0, bs_values=[32, 64, 128, 256, 512, 1024],
-                      model=dict(hidden=5120, intermediate_hidden=2304, num_experts=args.ep64_experts,
-                                 num_topk=6, num_shared_experts=1))
-    if args.bs_values is not None:
+        if args.ep64_regression_config:
+            from ep64_regression import inventory
+
+            config = inventory()[0][args.ep64_regression_config]
+        else:
+            config = dict(schema_version=1, seed=1234, warmup=10, iters=30, shared_weight_bits=8,
+                          activation_clamp=10.0, bs_values=[32, 64, 128, 256, 512, 1024],
+                          model=dict(hidden=5120, intermediate_hidden=2304, num_experts=args.ep64_experts,
+                                     num_topk=6, num_shared_experts=1))
+    elif args.ep64_regression_config:
+        raise ValueError("A packaged regression case requires --ep64-variant")
+    if args.bs_values is not None and not args.ep64_regression_config:
         config["bs_values"] = [int(value) for value in args.bs_values.split(",")]
     batches = config["bs_values"]
     if (
@@ -132,6 +140,7 @@ def make_plan(args):
     return dict(
         root=str(root),
         ep64_variant=args.ep64_variant,
+        ep64_regression_config=args.ep64_regression_config,
         hosts=hosts,
         config=config,
         input=args.input,

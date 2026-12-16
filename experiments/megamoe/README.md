@@ -5,7 +5,7 @@ Modified by Joyce_An 2026
 
 # MegaMoE
 
-八机 Flash 的逐项对照实验请看 [EP64 测试手册](EP64_TEST.md)。手册提供环境准备、每个实验开关的含义、运行命令和结果判读。
+八机 Flash 的逐项对照实验请看 [EP64 测试手册](EP64_TEST.md)。性能测试默认复测 6 个原有用例，逐个比较优化前后的耗时。请检查[性能回归判定](EP64_TEST.md#15-原有用例的性能回归判定)及未覆盖项。
 
 MegaMoE 在 Ascend950 上融合专家路由、两次分组矩阵乘、SwiGLU 和结果归并。三条路径共用 `deep_ep_experimental.megamoe` 包和 `SymmBuffer`，由 `mma_type` 选择计算类型。 构建和多机批量测试脚本位于 [scripts/](scripts/)。
 

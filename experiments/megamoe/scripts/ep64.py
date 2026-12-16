@@ -13,6 +13,7 @@ import sys
 import uuid
 
 import batch_launch
+import ep64_regression as regression
 from ep64_variants import VARIANTS
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -133,59 +134,150 @@ def read_case(run, bs):
     return row
 
 
-def report(directory):
-    jobs = load(directory / "runs.json")
+def read_runs(directory, jobs, policy=None, cache=None):
     rows, reference, accuracy = [], {}, {}
+    configs, wheels = {}, {}
     signature = None
     for name in jobs:
         run = directory.parent / name
         launch = load(run / "launch.json")
-        key = [launch[k] for k in ("hosts", "config", "input", "routing")]
-        key += [load(run / "ep64_build.json")["commit"], load(run / "artifacts.json")["cann"]]
+        case = launch.get("ep64_regression_config") or "flash"
+        stamp = load(run / "ep64_build.json")
+        artifact = load(run / "artifacts.json")
+        key = [launch["hosts"], launch["input"], stamp["commit"], artifact["cann"]]
         if signature is not None and signature != key:
-            raise ValueError("Do not mix hardware, revisions, CANN, shapes or routing in one report")
+            raise ValueError("Do not mix hardware, inputs, revisions or CANN in one report")
         signature = key
+        pair = launch["config"], launch["routing"]
+        if configs.setdefault(case, pair) != pair:
+            raise ValueError(f"Shape, seed or routing changed in {case}")
+        if case != "flash":
+            if not policy or policy["configs"].get(case) != launch["config"] or launch["routing"] != "balanced":
+                raise ValueError(f"Unplanned regression case: {case}")
+            if launch["mode"] == "perf" and not launch["measure_timer"]:
+                raise ValueError("Regression requires paired timing")
+        variant = stamp["variant"]
+        if wheels.setdefault(variant, artifact["wheel_sha256"]) != artifact["wheel_sha256"]:
+            raise ValueError(f"No matching full accuracy wheel for {variant}")
         for bs in launch["config"]["bs_values"]:
-            row = read_case(run, bs)
-            if "accuracy" in row:
-                accuracy[row["wheel_sha256"], bs] = row
-                if row["variant"] == "full":
-                    reference["digest", bs] = row["digest"]
+            if cache is not None:
+                if (name, bs) not in cache:
+                    cache[name, bs] = read_case(run, bs)
+                row = cache[name, bs].copy()
             else:
-                checked = accuracy.get((row["wheel_sha256"], bs))
+                row = read_case(run, bs)
+            row["config"] = case
+            identity = (case, variant, row["wheel_sha256"], bs)
+            if "accuracy" in row:
+                if identity in accuracy:
+                    raise ValueError(f"Duplicate accuracy case: {case}, {variant}, {bs}")
+                accuracy[identity] = row
+                if variant == "full":
+                    reference["digest", case, bs] = row["digest"]
+            else:
+                checked = accuracy.get(identity)
                 if checked is None:
-                    raise ValueError("No matching full accuracy run for this wheel")
+                    raise ValueError("No matching full accuracy run for this wheel and case")
                 row.update(
                     accuracy=checked["accuracy"],
                     digest=checked["digest"],
                     max_mixed_error=checked["max_mixed_error"],
                     accuracy_run=checked["run"],
                 )
-                if row["variant"] == "full":
-                    reference["p50", bs] = row["p50_us"]
+                if variant == "full":
+                    reference["p50", case, bs] = row["p50_us"]
             rows.append(row)
     for row in rows:
-        bs = row["bs"]
-        if ("digest", bs) in reference:
-            row["exact_vs_full"] = row["digest"] == reference["digest", bs]
-        if "p50_us" in row and ("p50", bs) in reference:
-            base = reference["p50", bs]
+        case, bs = row["config"], row["bs"]
+        if ("digest", case, bs) in reference:
+            row["exact_vs_full"] = row["digest"] == reference["digest", case, bs]
+        if "p50_us" in row and ("p50", case, bs) in reference:
+            base = reference["p50", case, bs]
             row["delta_vs_full_us"] = row["p50_us"] - base
             row["delta_vs_full_pct"] = 100 * (row["p50_us"] / base - 1)
+    return rows
+
+
+def report(directory, *, final=True, cache=None):
+    plan_file = directory / "regression_plan.json"
+    policy = load(plan_file) if plan_file.is_file() else None
+    if policy:
+        # Never keep a stale PASS after an interrupted run or a failed recheck.
+        (directory / "regression.json").write_text('{"status":"INCOMPLETE"}', encoding="utf-8")
+    rows = read_runs(directory, load(directory / "runs.json"), policy, cache)
     if rows:
         with (directory / "summary.csv").open("w", newline="", encoding="utf-8-sig") as stream:
             writer = csv.DictWriter(stream, fieldnames=list(dict.fromkeys(k for row in rows for k in row)))
             writer.writeheader()
             writer.writerows(rows)
-        for row in rows:
-            if "p50_us" in row:
-                print(
-                    f"{row['variant']:18s} BS={row['bs']:4} P50={row['p50_us']:9.3f} "
-                    f"P95={row['p95_us']:9.3f} delta_us={row.get('delta_vs_full_us', float('nan')):+.3f} "
-                    f"exact={row.get('exact_vs_full', 'N/A')}"
-                )
+        if final:
+            for row in rows:
+                if "p50_us" in row:
+                    print(
+                        f"{row['variant']:18s} {row['config']:24s} BS={row['bs']:5} P50={row['p50_us']:9.3f} "
+                        f"P95={row['p95_us']:9.3f} delta_us={row.get('delta_vs_full_us', float('nan')):+.3f} "
+                        f"exact={row.get('exact_vs_full', 'N/A')}"
+                    )
         print("[CSV]", directory / "summary.csv", flush=True)
+    if final and policy:
+        measurements = [r for r in rows if r["config"] != "flash" and "p50_us" in r]
+        regression.save(directory, *regression.evaluate(policy, measurements))
+    if final and not policy:
+        print("[REGRESSION] NOT RUN (no regression plan)")
     return rows
+
+
+def run_suite(args, variants, directory, policy):
+    completed, cache = [], {}
+    for variant in variants:
+        wheel = None
+        cases = [] if args.regression_only else ["flash"]
+        if policy:
+            cases.extend(policy["configs"])
+        for case in cases:
+            common = [
+                "--shared-code",
+                str(ROOT),
+                "--hosts-file",
+                str(args.hosts_file),
+                "--ep64-variant",
+                variant,
+                "--input",
+                args.input,
+                "--timeout",
+                str(args.timeout),
+            ]
+            if case == "flash":
+                common += ["--ep64-experts", str(args.experts), "--bs-values", args.bs, "--routing", args.routing]
+            else:
+                common += ["--ep64-regression-config", case, "--routing", "balanced"]
+            if args.plan:
+                common += ["--plan"]
+            for mode in ["accuracy"] if args.accuracy_only else ["accuracy", "perf"]:
+                flags = ["--mode", mode]
+                if mode == "perf":
+                    flags += ["--measure-timer"]
+                if wheel:
+                    flags += ["--wheel", wheel]
+                if mode == "accuracy" or not args.trace or case != "flash":
+                    flags += ["--no-timer"]
+                print(
+                    "[EP64]",
+                    variant,
+                    case,
+                    mode,
+                    "reuse wheel" if wheel else "build" if not args.plan else "plan",
+                    flush=True,
+                )
+                run = batch_launch.main(common + flags)
+                if args.plan:
+                    continue
+                wheel = load(run / "artifacts.json")["wheel"]
+                completed.append(run.name)
+                (directory / "runs.json").write_text(json.dumps(completed, indent=2), encoding="utf-8")
+                report(directory, final=False, cache=cache)
+    if not args.plan:
+        return report(directory)
 
 
 def main(argv=None):
@@ -199,7 +291,17 @@ def main(argv=None):
     parser.add_argument("--input", choices=("fp8", "bf16"), default="fp8")
     parser.add_argument("--routing", choices=("balanced", "random", "skewed"), default="balanced")
     parser.add_argument("--plan", action="store_true")
-    parser.add_argument("--accuracy-only", action="store_true")
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument("--accuracy-only", action="store_true", help="Flash accuracy only, no performance verdict")
+    scope.add_argument("--flash-only", action="store_true", help="Quick experiment, no regression verdict")
+    scope.add_argument("--regression-only", action="store_true", help="Only the packaged performance cases")
+    parser.add_argument(
+        "--regression-limit",
+        type=float,
+        default=5.0,
+        metavar="PCT",
+        help="P50 slowdown threshold in percent (P95 uses twice this value)",
+    )
     parser.add_argument("--trace", action="store_true", help="Also export traces on ranks 0-7")
     parser.add_argument("--timeout", type=int, default=7200)
     args = parser.parse_args(argv)
@@ -211,48 +313,22 @@ def main(argv=None):
     if any(not 1 <= int(s) <= 1025 for s in args.bs.split(",")):
         parser.error("Use 1..1024 or 1025 as a fallback check")
     directory = ROOT / "benchmark-runs" / f"flash_{datetime.now():%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:8]}"
+    policy = None
+    if not args.accuracy_only and not args.flash_only:
+        if not any(v != "upstream" for v in variants):
+            parser.error("Select a candidate for regression or use --flash-only")
+        variants = list(dict.fromkeys(["upstream", *variants]))
+        policy = regression.plan(variants, args.regression_limit)
+        print("[REGRESSION PLAN]", json.dumps(policy, indent=2), flush=True)
+    else:
+        print("[REGRESSION] NOT RUN: Flash-only selection", flush=True)
     if not args.plan:
         directory.mkdir(parents=True)
         print("[SUITE]", directory, flush=True)
-    completed = []
-    for variant in variants:
-        common = [
-            "--shared-code",
-            str(ROOT),
-            "--hosts-file",
-            str(args.hosts_file),
-            "--ep64-variant",
-            variant,
-            "--ep64-experts",
-            str(args.experts),
-            "--bs-values",
-            args.bs,
-            "--input",
-            args.input,
-            "--routing",
-            args.routing,
-            "--timeout",
-            str(args.timeout),
-        ]
-        if args.plan:
-            common += ["--plan"]
-        wheel = None
-        for mode in ["accuracy"] if args.accuracy_only else ["accuracy", "perf"]:
-            flags = ["--mode", mode]
-            if mode == "perf":
-                flags += ["--measure-timer"]
-                if wheel:
-                    flags += ["--wheel", wheel]
-            if mode == "accuracy" or not args.trace:
-                flags += ["--no-timer"]
-            print("[EP64]", variant, mode, "fresh build" if mode == "accuracy" else "reuse accuracy wheel", flush=True)
-            run = batch_launch.main(common + flags)
-            if args.plan:
-                continue
-            wheel = load(run / "artifacts.json")["wheel"]
-            completed.append(run.name)
-            (directory / "runs.json").write_text(json.dumps(completed, indent=2), encoding="utf-8")
-            report(directory)
+        if policy:
+            (directory / "regression_plan.json").write_text(json.dumps(policy, indent=2), encoding="utf-8")
+            (directory / "regression.json").write_text('{"status":"INCOMPLETE"}', encoding="utf-8")
+    return run_suite(args, variants, directory, policy)
 
 
 if __name__ == "__main__":
