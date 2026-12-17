@@ -5,6 +5,8 @@ Modified by Joyce_An 2026
 
 # MegaMoE
 
+[第二轮 Flash EP64 实验与 DeepGEMM 性能对比](docs/ep64/wave-pipeline.md) 包含 8 个可选版本、每项的适用条件、八机测试命令和差距报告方法。
+
 [Flash EP64 历次测试与决定](docs/ep64/README.md) 记录每轮实测、改变优化方向的依据和下一轮验证计划。
 
 八机 Flash 的逐项对照实验请看 [EP64 测试手册](EP64_TEST.md)。性能测试默认复测 6 个原有用例，逐个比较优化前后的耗时。请检查[性能回归判定](EP64_TEST.md#15-原有用例的性能回归判定)及未覆盖项。

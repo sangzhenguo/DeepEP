@@ -1,10 +1,12 @@
 # Flash MegaMoE 八机逐项验证手册
 
+**当前分支新增 8 个候选与对照。** [第二轮实验与 DeepGEMM 同输入对比](docs/ep64/wave-pipeline.md) 说明如何测试短 Wave、压缩返回地址、重新分配尾块、调整提交门槛，以及如何用原始数据计算还差多少微秒。
+
 查看[历次实测与判断变化](docs/ep64/README.md)。完成一轮后，按[记录模板](docs/ep64/TEMPLATE.md)新增目录，保留当时的依据、未覆盖项和下一轮要解决的问题。
 
 **正式验证用 `--suite smoke --bs 32,512` 起步。** 它比较上游和同事整版的两档 Flash 输入，并默认复测仓库已有的 6 个适用用例，检查其他模型和大批量是否变慢。先看 [性能回归判定](#15-原有用例的性能回归判定)。需要快速检查安装时加 `--flash-only`，该次没有回归结论。建议在空闲集群和独立 Conda 环境执行，脚本会在八台机器上安装测试包。
 
-本分支 [perf/ep64-flash-ablation](https://github.com/sangzhenguo/DeepEP/tree/perf/ep64-flash-ablation) 测试昇腾 950 上的 MegaMoE 融合推理。一次调用完成输入分发、专家计算、结果回传和加权求和。EP64 表示模型的专家分布在 64 张卡上。每卡一个进程，进程编号称为 rank。BS 表示**每张卡**本次处理的 token 行数，一行是一个输入位置的 5120 个特征。这里没有改动独立的 ElasticBuffer 通信接口。
+本分支 [perf/ep64-wave-pipeline](https://github.com/sangzhenguo/DeepEP/tree/perf/ep64-wave-pipeline) 测试昇腾 950 上的 MegaMoE 融合推理。一次调用完成输入分发、专家计算、结果回传和加权求和。EP64 表示模型的专家分布在 64 张卡上。每卡一个进程，进程编号称为 rank。BS 表示**每张卡**本次处理的 token 行数，一行是一个输入位置的 5120 个特征。这里没有改动独立的 ElasticBuffer 通信接口。
 
 ## 1. 准备环境
 
@@ -12,7 +14,7 @@
 
 - 用一台 Linux 控制机启动。8 台 Linux 计算节点各有 8 张空闲卡，同一节点可兼任控制机。控制机需能通过 SSH 访问所有节点，包括主节点自身。8 个 IPv4 地址必须分别绑定到不同机器的本地网卡，顺序决定 rank 分配。
 - 仓库必须在控制机和 8 台节点以**相同绝对路径**挂载的共享目录中，均可读写。构建时主节点使用独立的临时源码目录，依赖、安装包和数据文件留在共享仓库。检查主节点临时盘和共享盘空间。每个变体都保留独立安装包，性能采样原始文件也可能很大。
-- 准备一致的 Python ≥ 3.11、NumPy、匹配的 Torch 和 torch_npu、仓库锁定的 CANN 9.2.0、CMake、C++ 编译器、Git 和 Ascend 编译工具。主节点要能安装 [构建依赖](../../requirements-build.txt)，内网可预设 pip 镜像。需要支持 UDMA 的板卡和通信环境。UDMA 是用通信硬件把结果直接写到其他卡显存的方式。MTE 是通过芯片搬运单元读写映射地址的方式。
+- 准备一致的 Python ≥ 3.11、NumPy、匹配的 Torch 和 torch_npu、至少 CANN 9.2.0、CMake、C++ 编译器、Git 和 Ascend 编译工具。主节点要能安装 [构建依赖](../../requirements-build.txt)，内网可预设 pip 镜像。需要支持 UDMA 的板卡和通信环境。UDMA 是用通信硬件把结果直接写到其他卡显存的方式。MTE 是通过芯片搬运单元读写映射地址的方式。
 - **每次运行会通过 pip 强制重装该实验的 ascend-deepep 包**，运行结束保留最后一版。请用专用环境。不要同时运行其他会安装这个包的任务，也不要在运行期间切换分支。脚本只锁住当前仓库的一次多机启动。请不要把密码或真实主机清单提交进仓库。
 
 ### 1.2 在共享盘拉取分支
@@ -21,8 +23,8 @@
 
 ```bash
 cd /path/to/shared
-git clone --branch perf/ep64-flash-ablation https://github.com/sangzhenguo/DeepEP.git DeepEP-ep64
-cd DeepEP-ep64
+git clone --branch perf/ep64-wave-pipeline https://github.com/sangzhenguo/DeepEP.git DeepEP-wave
+cd DeepEP-wave
 git submodule update --init --recursive
 git status --short --branch
 git submodule status
@@ -213,7 +215,10 @@ python "$EP64" --hosts-file "$HOSTS_FILE" --variants upstream,full,act64 --bs 10
 | `compute` | 两层分核、共享输入和第一层权重、激活大小及同步 |
 | `shared` | 共享专家、路由并行、第二层写回与同步 |
 | `new` | 提前求和、首专家预取、4/8 向量批量转换 |
-| `all` | 29 个版本全部跑一遍。给定专家数、BS、路由下部分条件不会触发，不能将无差异一概解释为无收益 |
+| `pipeline` | 小批量每波工作量与返回地址压缩，含 full |
+| `tails` | full、原边界分段对照和末两块重新分配 |
+| `submit` | full、逐条提交、提前确认及 2 行和 3 行门槛 |
+| `all` | 37 个版本全部跑一遍。给定专家数、BS、路由下部分条件不会触发，不能将无差异一概解释为无收益 |
 
 只运行特定阶段时，可以使用底层脚本。下面示例用于构建或复用同一 wheel。第一次只构建部署，找到输出目录内 `artifacts.json` 的 wheel 字段。请把下一行示例路径换成实际值。
 
