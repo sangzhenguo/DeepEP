@@ -1,6 +1,8 @@
 # Flash MegaMoE 八机逐项验证手册
 
-**当前分支新增 8 个候选与对照。** [第二轮实验与 DeepGEMM 同输入对比](docs/ep64/wave-pipeline.md) 说明如何测试短 Wave、压缩返回地址、重新分配尾块、调整提交门槛，以及如何用原始数据计算还差多少微秒。
+**当前首选 `--suite power`。** 默认测试每卡 32、64、128、256、512、1024 行，比较 full 与综合候选 power_v1。用 `--suite power_search` 再加入三个单项候选。见[测试方法、复用同版本安装包和更新成绩](docs/ep64/power.md)。其他输入仅作专项或回归，历史命令可按需使用。
+
+[第二轮实验与 DeepGEMM 同输入对比](docs/ep64/wave-pipeline.md) 说明如何测试短 Wave、压缩返回地址、重新分配尾块、调整提交门槛，以及如何用原始数据计算还差多少微秒。
 
 查看[历次实测与判断变化](docs/ep64/README.md)。完成一轮后，按[记录模板](docs/ep64/TEMPLATE.md)新增目录，保留当时的依据、未覆盖项和下一轮要解决的问题。
 
@@ -218,7 +220,9 @@ python "$EP64" --hosts-file "$HOSTS_FILE" --variants upstream,full,act64 --bs 10
 | `pipeline` | 小批量每波工作量与返回地址压缩，含 full |
 | `tails` | full、原边界分段对照和末两块重新分配 |
 | `submit` | full、逐条提交、提前确认及 2 行和 3 行门槛 |
-| `all` | 37 个版本全部跑一遍。给定专家数、BS、路由下部分条件不会触发，不能将无差异一概解释为无收益 |
+| `power` | full 与 power_v1，默认六个 2 的幂次主档 |
+| `power_search` | 上述两版加 power_compact、power_reuse、power_batch2 |
+| `all` | 41 个版本全部跑一遍。给定专家数、BS、路由下部分条件不会触发，不能将无差异一概解释为无收益 |
 
 只运行特定阶段时，可以使用底层脚本。下面示例用于构建或复用同一 wheel。第一次只构建部署，找到输出目录内 `artifacts.json` 的 wheel 字段。请把下一行示例路径换成实际值。
 

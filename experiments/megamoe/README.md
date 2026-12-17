@@ -5,6 +5,8 @@ Modified by Joyce_An 2026
 
 # MegaMoE
 
+**当前主测 32、64、128、256、512、1024 行。** [第三轮综合版 power_v1、单项对照与历史报告](docs/ep64/power.md) · [第二轮测量与方向调整](docs/ep64/2026-12-17-r02/README.md)
+
 [第二轮 Flash EP64 实验与 DeepGEMM 性能对比](docs/ep64/wave-pipeline.md) 包含 8 个可选版本、每项的适用条件、八机测试命令和差距报告方法。
 
 [Flash EP64 历次测试与决定](docs/ep64/README.md) 记录每轮实测、改变优化方向的依据和下一轮验证计划。
