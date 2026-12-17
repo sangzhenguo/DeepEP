@@ -96,6 +96,19 @@ struct Params {
     MegaMoeOptimizedTilingData* tilingData;
 };
 
+// Shared by the metadata producer, local Combine and remote UDMA readers.
+__aicore__ inline uint32_t RouteRecordWords(const Params& params)
+{
+#if defined(EP64_COMPACT_TAG)
+    static_assert(RANK_ID == 0U && INT32_PER_256B == META_INFO_SIZE);
+    const auto* t = params.tilingData;
+    return FlashPipeline::RouteWords(t->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4 &&
+                                     FlashPipeline::PowerTag(*t), META_INFO_SIZE);
+#else
+    return META_INFO_SIZE;
+#endif
+}
+
 enum class AddrUpdateMode : int32_t { GMM1, GMM2 };
 
 struct BlockJobContext {

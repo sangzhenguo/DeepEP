@@ -7,6 +7,7 @@ using namespace MegaMoeOptimizedImpl;
 struct Shape {
     uint32_t epWorldSize=64, aicNum=32, blockAivNum=64, h=5120, hiddenDim=4608, topK=6;
     uint32_t sharedExpertNum=1, moeExpertPerRank=6, variableTokenCounts=0, bs=128;
+    uint32_t topkWeightsPrefetch=0;
 };
 
 static void check(uint32_t rows, uint32_t budget, uint32_t bias, bool active)
@@ -101,8 +102,51 @@ static void check_multi(uint32_t seed, uint32_t budget, bool lag)
     assert(pos.globalTokenIndex==starts[7]);
 }
 
+static void check_power()
+{
+    Shape t;
+    for (uint32_t n=0; n<=1025; ++n) {
+        t.bs=n;
+        bool tag=false, reuse=false;
+#ifdef EP64_POWER_V1
+        tag=n==32 || n==64 || n==128 || n==256;
+#ifdef EP64_REUSE_INDICES
+        reuse=n==512 || n==1024;
+#endif
+#endif
+        assert(FlashPipeline::PowerTag(t)==tag);
+        assert(FlashPipeline::ReuseIndices(t,true)==reuse);
+        assert(!FlashPipeline::ReuseIndices(t,false));
+        t.moeExpertPerRank=7;
+        assert(!FlashPipeline::PowerTag(t) && !FlashPipeline::ReuseIndices(t,true));
+        t.moeExpertPerRank=6; t.topkWeightsPrefetch=1;
+        assert(!FlashPipeline::PowerTag(t) && !FlashPipeline::ReuseIndices(t,true));
+        t.topkWeightsPrefetch=0;
+#ifdef EP64_COMPACT_TAG
+        assert(FlashPipeline::RouteWords(tag,8)==(tag ? 1 : 8));
+#else
+        assert(FlashPipeline::RouteWords(tag,8)==8);
+#endif
+    }
+#ifdef EP64_POWER_BATCH2
+    static_assert(FlashPipeline::BatchThreshold(true)==2);
+    static_assert(FlashPipeline::BatchThreshold(false)==4);
+#endif
+    // A clipped slice can start partway through an expert/peer interval.
+    for (uint32_t capacity=512;capacity<=2048;capacity*=2) {
+        for (uint32_t key=0;key<6*64;++key) {
+            uint32_t lo=17U*key, length=key%19;
+            for (uint32_t start=0;start<=length;++start) {
+                auto off=FlashPipeline::IndexOffset(key,capacity*4U,lo+start,lo);
+                for (uint32_t j=start;j<length;++j) assert(off+j-start==key*capacity+j);
+            }
+        }
+    }
+}
+
 int main()
 {
+    check_power();
     Shape s;
     assert(FlashPipeline::Matches(s));
     s.moeExpertPerRank=7; assert(FlashPipeline::Matches(s));

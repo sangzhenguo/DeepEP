@@ -13,6 +13,7 @@ import sys
 import uuid
 
 import batch_launch
+import ep64_history
 import ep64_regression as regression
 from ep64_variants import VARIANTS
 
@@ -27,6 +28,8 @@ SUITES = {
     "pipeline": "full,tag32,wave2,wave3,wave2_tag",
     "tails": "full,tail_control,tail192",
     "submit": "full,no_batch,early_quiet,batch2,batch3",
+    "power": "full,power_v1",
+    "power_search": "full,power_v1,power_compact,power_reuse,power_batch2",
     "all": ",".join(VARIANTS),
 }
 
@@ -111,7 +114,10 @@ def read_case(run, bs):
     if "remote_rows" in probe[0]:
         for field in ("remote_rows", "batched_rows", "submissions", "tail_experts"):
             row[field] = sum(p[field] for p in probe)
-        for field in ("wave_groups", "packed_route"):
+        fields = ["wave_groups", "packed_route"]
+        if "route_words" in probe[0]:
+            fields.extend(["route_words", "reuse_indices", "batch_min"])
+        for field in fields:
             values = {p[field] for p in probe}
             if len(values) != 1:
                 raise ValueError(f"Different {field} policies in {case}")
@@ -196,17 +202,18 @@ def read_runs(directory, jobs, policy=None, cache=None):
                     max_mixed_error=checked["max_mixed_error"],
                     accuracy_run=checked["run"],
                 )
-                if variant == "full":
-                    reference["p50", case, bs] = row["p50_us"]
+                if variant in ("full", "power_v1"):
+                    reference[variant, case, bs] = row["p50_us"]
             rows.append(row)
     for row in rows:
         case, bs = row["config"], row["bs"]
         if ("digest", case, bs) in reference:
             row["exact_vs_full"] = row["digest"] == reference["digest", case, bs]
-        if "p50_us" in row and ("p50", case, bs) in reference:
-            base = reference["p50", case, bs]
-            row["delta_vs_full_us"] = row["p50_us"] - base
-            row["delta_vs_full_pct"] = 100 * (row["p50_us"] / base - 1)
+        for baseline in ("full", "power_v1"):
+            if "p50_us" in row and (baseline, case, bs) in reference:
+                base = reference[baseline, case, bs]
+                row[f"delta_vs_{baseline}_us"] = row["p50_us"] - base
+                row[f"delta_vs_{baseline}_pct"] = 100 * (row["p50_us"] / base - 1)
     return rows
 
 
@@ -216,7 +223,12 @@ def report(directory, *, final=True, cache=None):
     if policy:
         # Never keep a stale PASS after an interrupted run or a failed recheck.
         (directory / "regression.json").write_text('{"status":"INCOMPLETE"}', encoding="utf-8")
-    rows = read_runs(directory, load(directory / "runs.json"), policy, cache)
+    if final and (directory / "power.json").exists():
+        # A failed recheck must never leave a stale validated snapshot.
+        ep64_history.write_atomic(directory / "power.json", '{"regression":"INCOMPLETE","rows":[]}')
+        ep64_history.write_atomic(directory / "power.md", "INCOMPLETE\n")
+    jobs = load(directory / "runs.json")
+    rows = read_runs(directory, jobs, policy, cache)
     if rows:
         with (directory / "summary.csv").open("w", newline="", encoding="utf-8-sig") as stream:
             writer = csv.DictWriter(stream, fieldnames=list(dict.fromkeys(k for row in rows for k in row)))
@@ -231,18 +243,47 @@ def report(directory, *, final=True, cache=None):
                         f"exact={row.get('exact_vs_full', 'N/A')}"
                     )
         print("[CSV]", directory / "summary.csv", flush=True)
-    if final and policy:
-        measurements = [r for r in rows if r["config"] != "flash" and "p50_us" in r]
-        regression.save(directory, *regression.evaluate(policy, measurements))
-    if final and not policy:
-        print("[REGRESSION] NOT RUN (no regression plan)")
+    if final:
+        status = "NOT_RUN"
+        if policy:
+            measurements = [r for r in rows if r["config"] != "flash" and "p50_us" in r]
+            decision, details = regression.evaluate(policy, measurements)
+            status = decision["status"]
+        if jobs:
+            ep64_history.record_suite(directory, rows, load(directory.parent / jobs[0] / "launch.json"), status)
+        if policy:
+            regression.save(directory, decision, details)
+        else:
+            print("[REGRESSION] NOT RUN (no regression plan)")
     return rows
+
+
+def previous_wheels(suite):
+    # Reuse packages, not timing or accuracy rows. The remote launcher also
+    # verifies the embedded variant and exact commit before installation.
+    wheels = {}
+    for name in load(suite / "runs.json"):
+        run = suite.parent / name
+        stamp = load(run / "ep64_build.json")
+        artifact = load(run / "artifacts.json")
+        if load(run / "success.json")["run_id"] != name or artifact["commit"] != stamp["commit"]:
+            raise ValueError(f"Invalid build record in {run}")
+        item = artifact["wheel"], artifact["wheel_sha256"]
+        if wheels.setdefault(stamp["variant"], item) != item:
+            raise ValueError(f"Inconsistent wheels in {suite}")
+    return wheels
 
 
 def run_suite(args, variants, directory, policy):
     completed, cache = [], {}
+    reusable = previous_wheels(args.reuse_suite.resolve()) if args.reuse_suite else {}
     for variant in variants:
         wheel = None
+        if variant in reusable:
+            wheel, expected = reusable[variant]
+            with Path(wheel).open("rb") as stream:
+                if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
+                    raise ValueError(f"Wheel changed: {wheel}")
         cases = [] if args.regression_only else ["flash"]
         if policy:
             cases.extend(policy["configs"])
@@ -296,10 +337,11 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--report", type=Path, help="Recompute a suite summary from the original files")
     parser.add_argument("--hosts-file", type=Path)
+    parser.add_argument("--reuse-suite", type=Path, help="Reuse same-commit wheels from a previous flash_* directory")
     parser.add_argument("--suite", choices=SUITES, default="smoke")
     parser.add_argument("--variants", help="Comma-separated override, e.g. full,no_udma,no_batch")
     parser.add_argument("--experts", type=int, choices=(384, 448), default=384)
-    parser.add_argument("--bs", default="32,512")
+    parser.add_argument("--bs", help="Comma-separated sizes. Power profiles default to 32,64,128,256,512,1024.")
     parser.add_argument("--input", choices=("fp8", "bf16"), default="fp8")
     parser.add_argument("--routing", choices=("balanced", "random", "skewed"), default="balanced")
     parser.add_argument("--plan", action="store_true")
@@ -322,6 +364,8 @@ def main(argv=None):
     variants = (args.variants or SUITES[args.suite]).split(",")
     if not args.hosts_file or len(set(variants)) != len(variants) or set(variants) - VARIANTS.keys():
         parser.error("Supply --hosts-file and distinct names from " + ", ".join(VARIANTS))
+    if args.bs is None:
+        args.bs = "32,64,128,256,512,1024" if any(v.startswith("power_") for v in variants) else "32,512"
     if any(not 1 <= int(s) <= 1025 for s in args.bs.split(",")):
         parser.error("Use 1..1024 or 1025 as a fallback check")
     directory = ROOT / "benchmark-runs" / f"flash_{datetime.now():%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:8]}"

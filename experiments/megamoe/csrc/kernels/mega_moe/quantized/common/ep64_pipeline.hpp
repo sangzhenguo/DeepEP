@@ -22,6 +22,51 @@ FLASH_POLICY_INLINE bool Matches(const T& t)
            t.bs > 0U && t.bs <= 1024U;
 }
 
+// The cumulative profile has evidence only for the original 384-expert Flash shape.
+// Keep the original schedule and leave unrelated models, ragged batches and
+// pre-quantization weighting on their existing code paths.
+template <class T>
+FLASH_POLICY_INLINE bool PowerShape(const T& t)
+{
+    return Matches(t) && t.moeExpertPerRank == 6U && t.topkWeightsPrefetch == 0U;
+}
+
+template <class T>
+FLASH_POLICY_INLINE bool PowerTag(const T& t)
+{
+#ifdef EP64_POWER_V1
+    return PowerShape(t) && (t.bs == 32U || t.bs == 64U || t.bs == 128U || t.bs == 256U);
+#else
+    return false;
+#endif
+}
+
+template <class T>
+FLASH_POLICY_INLINE bool ReuseIndices(const T& t, bool peerPut)
+{
+#if defined(EP64_POWER_V1) && defined(EP64_REUSE_INDICES)
+    return peerPut && PowerShape(t) && (t.bs == 512U || t.bs == 1024U);
+#else
+    return false;
+#endif
+}
+
+FLASH_POLICY_INLINE constexpr uint64_t IndexOffset(uint32_t expertPeer, uint64_t strideBytes,
+                                                    uint32_t row, uint32_t peerBegin)
+{
+    // Each (local expert, source rank) owns a padded list of flattened top-k positions.
+    // The ordinal stays relative to the entire peer interval even after a Wave cut.
+    return static_cast<uint64_t>(expertPeer) * strideBytes / sizeof(int32_t) + (row - peerBegin);
+}
+
+FLASH_POLICY_INLINE constexpr uint32_t RouteWords(bool usePowerTag, uint32_t original)
+{
+#ifdef EP64_COMPACT_TAG
+    if (usePowerTag) return 1U;
+#endif
+    return original;
+}
+
 FLASH_POLICY_INLINE constexpr uint32_t WaveGroups(uint32_t original, uint32_t bs, bool eligible)
 {
 #ifdef EP64_WAVE_GROUPS
@@ -31,8 +76,11 @@ FLASH_POLICY_INLINE constexpr uint32_t WaveGroups(uint32_t original, uint32_t bs
     return original;
 }
 
-FLASH_POLICY_INLINE constexpr uint32_t BatchThreshold()
+FLASH_POLICY_INLINE constexpr uint32_t BatchThreshold(bool twoRowExperiment = false)
 {
+#ifdef EP64_POWER_BATCH2
+    if (twoRowExperiment) return 2U;
+#endif
 #ifdef EP64_BATCH_MIN
     static_assert(EP64_BATCH_MIN == 2 || EP64_BATCH_MIN == 3);
     return EP64_BATCH_MIN;

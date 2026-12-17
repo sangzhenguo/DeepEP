@@ -276,6 +276,16 @@ private:
             aclshmemi_udma_qp_info_fetch() != nullptr;
     }
 
+    __aicore__ inline uint32_t PeerBatchThreshold() const
+    {
+#if defined(EP64_POWER_BATCH2)
+        return FlashPipeline::BatchThreshold(commonConfig_.tokenNum == 128U &&
+                                             FlashPipeline::PowerTag(*params_.tilingData));
+#else
+        return FlashPipeline::BatchThreshold();
+#endif
+    }
+
     // Contiguous Dispatch preserves source ordering. Assign both halves of the peer
     // table to the same physical AIV1 for every wave, with one writer per peer QP.
     __aicore__ inline void SendPeerSlice(const AivTaskCursor& cursor, uint32_t rows)
@@ -285,6 +295,8 @@ private:
         const uint32_t end = first + rows;
         constexpr uint32_t bytes = 5120U * sizeof(bfloat16_t);
         const auto& prefix = tokenDispatchScratch_.cumsumInfoTensor;
+        const uint32_t batchThreshold = PeerBatchThreshold();
+        const uint32_t recordWords = RouteRecordWords(params_);
         timer_.SetWave(static_cast<int64_t>(cursor.wave));
         timer_.SetSlice(begin.expertIdx, begin.tokenIndexInExpert, rows);
         OptimizedAscendTimerTileScope span(timer_.Enabled() ? &timer_ : nullptr,
@@ -306,7 +318,7 @@ private:
             if (timer_.Enabled()) {
                 remoteRows_ += b - a;
 #if !defined(EP64_NO_BATCH)
-                if (b - a >= FlashPipeline::BatchThreshold()) {
+                if (b - a >= batchThreshold) {
                     batchedRows_ += b - a;
                     submittedBatches_ += (b - a + 15U) / 16U;
                 }
@@ -317,18 +329,34 @@ private:
             // Reuse the staging area that the scalar route reader leaves untouched.
             aclshmemx_submit_state_t batch{};
             auto ub = reinterpret_cast<__ubuf__ uint8_t*>(waveCombineScratch_.metaInfoTensor.GetPhyAddr());
+#if defined(EP64_REUSE_INDICES)
+            // The dense-count protocol sends each peer's flat indices before its count.
+            // Read its original list before publishing that peer's final completion.
+            // An expert may span slices: the ordinal is relative to lo, never to a.
+            const bool reuse = tokenDispatchConfig_.reuseLocalRank != ~0U;
+            auto* index = reinterpret_cast<__gm__ int32_t*>(params_.peermemInfo.maskRecvPtr) +
+                FlashPipeline::IndexOffset(idx, tokenDispatchConfig_.routeIndexAlignSize, a, lo);
+#endif
             for (uint32_t row = a; row < b; ++row) {
-                auto ptr = reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.metaInfoPtr) +
-                    static_cast<uint64_t>(row) * META_INFO_SIZE;
-                const uint32_t tag = static_cast<uint32_t>(ReadGmByPassDCache(ptr + RANK_ID));
-                const uint64_t flat = (tag >> 31U) ? (tag & 0xffffU) :
-                    CombineImpl::GetCombineDstRowIndex(CombineImpl::LoadGmCombineTokenRoute(params_, row), params_);
+                uint64_t flat;
+#if defined(EP64_REUSE_INDICES)
+                if (reuse) {
+                    flat = static_cast<uint32_t>(ReadGmByPassDCache(index + (row - a)));
+                } else
+#endif
+                {
+                    auto ptr = reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.metaInfoPtr) +
+                        static_cast<uint64_t>(row) * recordWords;
+                    const uint32_t tag = static_cast<uint32_t>(ReadGmByPassDCache(ptr + RANK_ID));
+                    flat = (tag >> 31U) ? (tag & 0xffffU) :
+                        CombineImpl::GetCombineDstRowIndex(CombineImpl::LoadGmCombineTokenRoute(params_, row), params_);
+                }
                 auto dst = params_.peermemInfo.combineSendPtr + flat * bytes;
                 auto src = params_.workspaceInfo.gmm2MmadResPtr + static_cast<uint64_t>(row) * bytes;
 #if defined(EP64_NO_BATCH)
                 if (true) {
 #else
-                if (b - a < FlashPipeline::BatchThreshold()) {
+                if (b - a < batchThreshold) {
 #endif
                     aclshmemx_udma_qp_put_nbi<uint8_t,PIPE_S,FlashPutRO>(dst,src,nullptr,bytes,peer,0U,0U);
                 } else if (row + 1U == b || (row - a) % 16U == 15U) {
@@ -1022,12 +1050,31 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
 #endif
     }
 #endif
+#if defined(EP64_REUSE_INDICES)
+    if constexpr (g_coreType == AIV) {
+        // Only the contiguous UDMA path can skip metadata writes. The MTE
+        // fallback, local rows, inline-index decode and weighted inputs keep records.
+        tokenDispatchConfig_.reuseLocalRank =
+            FlashPipeline::ReuseIndices(*params_.tilingData, this->peerExport_) &&
+            FlashDenseCounts(params_.tilingData) && FlashDirectCountEpoch(params_)
+                ? commonConfig_.rankId : ~0U;
+    }
+#endif
 #if defined(EP64_PROBE)
     if constexpr (g_coreType == AIV) {
         if (GetSubBlockIdx() == 1U) {
             timer_.FlashProbe(0, this->peerExport_ ? 2 : 1);
             timer_.FlashProbe(7, mGroupsPerWave_);
             timer_.FlashProbe(8, UsePackedDispatchRoute(params_));
+            timer_.FlashProbe(10, RouteRecordWords(params_));
+            uint32_t sendPolicy = FlashPipeline::BatchThreshold();
+#if ACLSHMEM_UDMA_SUPPORTED
+            sendPolicy = PeerBatchThreshold();
+#endif
+#if defined(EP64_REUSE_INDICES)
+            if (tokenDispatchConfig_.reuseLocalRank != ~0U) sendPolicy |= 0x100U;
+#endif
+            timer_.FlashProbe(11, sendPolicy);
         }
     }
 #endif

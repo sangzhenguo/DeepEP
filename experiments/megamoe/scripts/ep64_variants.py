@@ -48,6 +48,10 @@ VARIANTS = {
     "batch3": "BATCH_MIN=3",
     "tail_control": "TAIL_FIRST=256",
     "tail192": "TAIL_FIRST=192",
+    "power_v1": "POWER_V1",
+    "power_compact": "POWER_V1 COMPACT_TAG",
+    "power_reuse": "POWER_V1 REUSE_INDICES",
+    "power_batch2": "POWER_V1 POWER_BATCH2",
 }
 
 

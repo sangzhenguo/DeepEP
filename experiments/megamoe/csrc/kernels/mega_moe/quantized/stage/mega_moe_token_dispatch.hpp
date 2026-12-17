@@ -40,6 +40,9 @@ struct TokenDispatchConfig {
     uint32_t quantScaleAlignBytes;
     uint32_t quantTokenScaleAlignBytes;
     uint32_t ranksPerNode;
+#if defined(EP64_REUSE_INDICES)
+    uint32_t reuseLocalRank = ~0U;
+#endif
 };
 
 template <typename ActivationType>
@@ -123,6 +126,9 @@ __aicore__ inline LocalTensor<ActivationType> GetDispatchCopyBuffer(const TokenD
 __aicore__ inline bool UsePackedDispatchRoute(const Params& params)
 {
     const auto* t = params.tilingData;
+#if defined(EP64_POWER_V1)
+    if (t->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4 && FlashPipeline::PowerTag(*t)) return true;
+#endif
 #if defined(EP64_ROUTE_TAG)
     // Give the default post-GMM2 weighting path the same compact return address.
     // Never change the weighting point, token payload or the eight-word record stride.
@@ -161,8 +167,13 @@ __aicore__ inline void FetchDispatchTokenAndMetaInfo(const TokenDispatchConfig& 
     // 该行只有一个owner；真正发布ready前会等待payload写出并执行DDR barrier。
 
     scratch.metaInfoTensor.SetValue(bufferIdx * INT32_PER_256B + TOPK_INDEX, topkSlot);
+#if defined(EP64_REUSE_INDICES)
+    // The data movement and the UB row bookkeeping above are still required.
+    // Local rows always need a record for CombineWaveTokenRange.
+    if (context.reuseLocalRank != ~0U && static_cast<uint32_t>(remoteRankIdx) != context.reuseLocalRank) return;
+#endif
     auto route = reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.metaInfoPtr) +
-                 static_cast<uint64_t>(copyIdx) * INT32_PER_256B;
+                 static_cast<uint64_t>(copyIdx) * RouteRecordWords(params);
     if (UsePackedDispatchRoute(params)) {
         // The per-token TopK index is already a flat destination row (token*6+slot).
         // Rank uses 6 bits. Rows 0..6143 fit in the low 16 bits.

@@ -6,9 +6,13 @@ import json
 from .timer.w4a8.protocol import FIXED_NAMES, LAYOUT, MAX_DYNAMIC_ITER, N_CORE_COUNT
 
 
-def decode(words, variant, bs, *, flash_shape=True):
+def decode(words, variant, bs, *, flash_shape=True, experts=384):
     # Each physical group has the AIC, AIV0 and AIV1 in this order.
-    if len(words) != N_CORE_COUNT or len(words[0]) not in (4, 10) or any(len(row) != len(words[0]) for row in words):
+    if (
+        len(words) != N_CORE_COUNT
+        or len(words[0]) not in (4, 10, 12)
+        or any(len(row) != len(words[0]) for row in words)
+    ):
         raise ValueError("Unexpected EP64 timer shape")
     owners = words[2::3]
     path_ids = {int(row[0]) for row in owners}
@@ -19,7 +23,9 @@ def decode(words, variant, bs, *, flash_shape=True):
             "Check SHMEM UDMA, QPs, board, optimized kernel and wheel."
         )
     extra = {}
-    if len(words[0]) == 10:
+    if variant.startswith("power_") and len(words[0]) != 12:
+        raise RuntimeError("Missing power profile diagnostics")
+    if len(words[0]) >= 10:
         wave, packed = {int(row[7]) for row in owners}, {int(row[8]) for row in owners}
         if len(wave) != 1 or len(packed) != 1:
             raise RuntimeError("Inconsistent routing or wave policy within rank")
@@ -44,6 +50,25 @@ def decode(words, variant, bs, *, flash_shape=True):
             submissions=remote - batched + batches,
             tail_experts=tail.pop(),
         )
+    if len(words[0]) == 12:
+        modes = {(int(row[10]), int(row[11])) for row in owners}
+        if len(modes) != 1:
+            raise RuntimeError("Inconsistent address layouts across communication cores")
+        stride, mode = modes.pop()
+        reuse, threshold = mode >> 8, mode & 255
+        if variant.startswith("power_"):
+            supported = flash_shape and experts == 384
+            tagged = supported and bs in (32, 64, 128, 256)
+            compact = variant == "power_compact" and tagged
+            direct = variant == "power_reuse" and supported and bs in (512, 1024)
+            batch = 2 if variant == "power_batch2" and supported and bs == 128 else 4
+            if (tag, stride, reuse, threshold) != (int(tagged), 1 if compact else 8, int(direct), batch):
+                raise RuntimeError(f"Unexpected power path: {variant=} {bs=} {tag=} {stride=} {mode=}")
+        extra.update(
+            route_words=stride,
+            reuse_indices=reuse,
+            batch_min=threshold if expected == 2 and variant != "no_batch" else 0,
+        )
     return dict(
         **extra,
         transport="udma" if expected == 2 else "mte",
@@ -53,7 +78,14 @@ def decode(words, variant, bs, *, flash_shape=True):
     )
 
 
-def check_run(variant, buffer, bs, call, group, rank, case, model):
+def verify_remote_rows(peers):
+    expected = sum(p["expected_remote_rows"] for p in peers)
+    actual = sum(p["remote_rows"] for p in peers)
+    if actual != expected:
+        raise RuntimeError(f"Remote return rows disagree with input routing: expected {expected}, got {actual}")
+
+
+def check_run(variant, buffer, bs, call, group, rank, case, model, ids):
     stamp = json.loads(files(__package__).joinpath("configs", "_ep64_build.json").read_text())
     if stamp["variant"] != variant or buffer.last_launched_backend != "mte_optimized":
         raise RuntimeError(f"Wrong variant or kernel: {stamp}, {buffer.last_launched_backend}")
@@ -72,10 +104,21 @@ def check_run(variant, buffer, bs, call, group, rank, case, model):
             and model["num_shared_experts"] == 1
         )
         diagnostic = decode(
-            counters[:, start : start + 10].contiguous().cpu().tolist(), variant, bs, flash_shape=flash_shape
+            counters[:, start : start + 12].contiguous().cpu().tolist(),
+            variant,
+            bs,
+            flash_shape=flash_shape,
+            experts=model["num_experts"],
         )
+    verify_rows = variant.startswith("power_") and diagnostic["transport"] == "udma"
+    if verify_rows:
+        # Input routes describe the other direction. Compare only global totals.
+        local_experts = model["num_experts"] // group.size()
+        diagnostic["expected_remote_rows"] = int(((ids // local_experts) != rank).sum())
     diagnostic.update(variant=variant, rank=rank, bs=bs)
     peers = group.all_gather(diagnostic, f"Flash EP64 probe BS={bs}")
+    if verify_rows:
+        verify_remote_rows(peers)
     if rank == 0:
         (case / "ep64_probe.json").write_text(json.dumps(peers, indent=2), encoding="utf-8")
         print(

@@ -63,7 +63,7 @@ __aicore__ inline CombineTokenRoute LoadCombineTokenRoute(const LocalTensor<int3
 // 调用者先观察同一slice的GMM2 ready；Dispatch生成的metadata此时已发布，不改变可见性协议。
 __aicore__ inline CombineTokenRoute LoadGmCombineTokenRoute(const Params& params, uint64_t row)
 {
-    auto record = reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.metaInfoPtr) + row * META_INFO_SIZE;
+    auto record = reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.metaInfoPtr) + row * RouteRecordWords(params);
     const auto rank = static_cast<uint32_t>(ReadGmByPassDCache(record + RANK_ID));
     if ((rank >> 31U) != 0U) {
         const uint32_t flat = rank & 0xffffU;
