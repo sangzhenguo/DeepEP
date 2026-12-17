@@ -166,6 +166,7 @@ def main():
 
 def run(args, config, group):
     import torch
+    import torch_npu
     from .api import SymmBuffer, fp8_fp4_mega_moe, transform_weights_for_mega_moe
     from .reference import make_weights, quantize_input
     from .validation import collective_check
@@ -276,6 +277,12 @@ def run(args, config, group):
             activation = torch.from_numpy(x).to(device="npu", dtype=torch.bfloat16)
         else:
             data, scale = quantize_input(x)
+            if os.environ.get("DEEPEP_EP64_EXPECT") and args.measure_timer and config.get("activation_clamp") == 10:
+                from .ep64_match import identity
+
+                machine = identity(torch, torch_npu, rank, model, args.routing, bs, raw, shared_raw,
+                                   data, scale, ids, weights)
+                (case / "match.json").write_text(json.dumps(machine, indent=2), encoding="utf-8")
             buffer.x[:bs].copy_(torch.from_numpy(data).npu().view(torch.float8_e4m3fn))
             buffer.x_sf[:bs].copy_(torch.from_numpy(scale).npu().view(torch.float8_e8m0fnu))
             activation = None

@@ -103,6 +103,13 @@ private:
     static constexpr bool ASYNC_GMM1 = true;
     // 两层同向分核；执行、空任务判断与完成通知必须共用这个方向。
     bool reverseDown_ = false;
+    bool splitTail_ = false;
+#if defined(EP64_PROBE)
+    uint32_t remoteRows_ = 0U;
+    uint32_t submittedBatches_ = 0U;
+    uint32_t batchedRows_ = 0U;
+    uint32_t adjustedExperts_ = 0U;
+#endif
 
     using Gmm1Config = GmmKernel::Config<true, QuantOutType, Weight1Type, bfloat16_t, QuantScaleOutType,
                                          QuantScaleOutType, false, false, false, true, FuseGateUp>;
@@ -295,8 +302,16 @@ private:
                     params_.workspaceInfo.gmm2MmadResPtr, a, b-a, a, combineRowSequence_);
                 continue;
             }
-#if defined(EP64_PROBE) && !defined(EP64_NO_BATCH)
-            if (timer_.Enabled() && b - a >= 4U) timer_.FlashProbe(3, 1);
+#if defined(EP64_PROBE)
+            if (timer_.Enabled()) {
+                remoteRows_ += b - a;
+#if !defined(EP64_NO_BATCH)
+                if (b - a >= FlashPipeline::BatchThreshold()) {
+                    batchedRows_ += b - a;
+                    submittedBatches_ += (b - a + 15U) / 16U;
+                }
+#endif
+            }
 #endif
             // One batch per destination, with at most sixteen 64-byte descriptors.
             // Reuse the staging area that the scalar route reader leaves untouched.
@@ -313,7 +328,7 @@ private:
 #if defined(EP64_NO_BATCH)
                 if (true) {
 #else
-                if (b - a < 4U) {
+                if (b - a < FlashPipeline::BatchThreshold()) {
 #endif
                     aclshmemx_udma_qp_put_nbi<uint8_t,PIPE_S,FlashPutRO>(dst,src,nullptr,bytes,peer,0U,0U);
                 } else if (row + 1U == b || (row - a) % 16U == 15U) {
@@ -347,7 +362,7 @@ private:
             (commonConfig_.moeExpertPerRank != 6U && commonConfig_.moeExpertPerRank != 7U)) {
             return PlanNextExpertTokenRangeInWave<GMM1_TILE_M>(
                 params_.workspaceInfo.expertRevTokenNumsPtr, countWorkspace_, commonConfig_.moeExpertPerRank,
-                capacity, used, pos);
+                capacity, used, pos, splitTail_);
         }
         while (pos.expertIdx < commonConfig_.moeExpertPerRank && used < capacity) {
             const uint32_t last = (pos.expertIdx + 1U) * commonConfig_.worldSize - 1U;
@@ -551,6 +566,17 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Dispatc
                 tokenDispatchConfig_, commonConfig_, dispatchJob, syncWorkspaceLayout_, params_, g_winRankAddr_,
                 tokenDispatchScratch_, slice, &dispatchAsync_);
         }
+#if defined(EP64_TAIL_FIRST)
+        // Dispatch copies are already issued at physical row addresses. RetireDispatchReady
+        // consumes only the interval length and logical slot. Translate its row range
+        // after issuing the stores, never the actual source or destination.
+        if (splitTail_ && dispatchAsync_.pending) {
+            const uint32_t slot = FlashPipeline::GroupSlot<GMM1_TILE_M>(slice.rowStartInExpert);
+            const uint32_t shift = slot * GMM1_TILE_M - slice.rowStartInExpert;
+            dispatchAsync_.completed.localExpertRowBegin += shift;
+            dispatchAsync_.completed.localExpertRowEnd += shift;
+        }
+#endif
         timer_.EndSpan(OptimizedAscendTimer::AIV_DISPATCH_ISSUE);
     }
     // 这里提交issue游标；completed范围另存dispatchAsync_，下次访问真实完成后才发布ready。
@@ -902,6 +928,14 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
         timer_.EndSpan(OptimizedAscendTimer::AIV_COMBINE_WAIT);
     }
 #endif
+#if defined(EP64_PROBE)
+    if (timer_.Enabled()) {
+        timer_.FlashProbe(3, batchedRows_ != 0U);
+        timer_.FlashProbe(4, remoteRows_);
+        timer_.FlashProbe(5, batchedRows_);
+        timer_.FlashProbe(6, submittedBatches_);
+    }
+#endif
     DrainCombineRowBuffers(combineRowSequence_, waveCombineBuffers_.rowBufferCount, waveCombineBuffers_.eventBase);
     timer_.ClearSlice();
     timer_.SetWave(OptimizedAscendTimer::NO_WAVE);
@@ -934,7 +968,10 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::RunGmm2
         uint32_t offset = 0U;
         while (offset < original.rowCount) {
             const uint32_t left = original.rowCount - offset;
-            const uint32_t count = CutLastProjection(expertIdx, left) ? GMM1_TILE_M : left;
+            // Replay the same physical sub-slices as GMM1 and the AIV1 completion cursor.
+            const uint32_t span = FlashPipeline::SliceRows<GMM1_TILE_M>(
+                expertTokenCount, original.rowStartInExpert + offset, left, splitTail_);
+            const uint32_t count = CutLastProjection(expertIdx, span) ? GMM1_TILE_M : span;
             const ExpertSlice slice{expertIdx, original.rowStartInExpert + offset, count,
                                     original.globalRowStart + offset};
             offset += count;
@@ -970,6 +1007,14 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
     // GMM1/GMM2 交错流水只记录一次阶段入口，各 Wave 完成轮次由独立计数记录。
     exceptionDump_.UpdateStage(MegaMoeOptimizedImpl::Stage::MOE_GMM1_ACTIVATION);
     DispatchBuffInit();
+#if defined(EP64_WAVE_GROUPS) || defined(EP64_TAIL_FIRST)
+    const bool eligible = !computeReplay_ && FlashPipeline::Matches(*params_.tilingData);
+    mGroupsPerWave_ = FlashPipeline::WaveGroups(mGroupsPerWave_, commonConfig_.tokenNum, eligible);
+#if defined(EP64_TAIL_FIRST)
+    // Decode owns multi-expert Dispatch ranges. Retain their original group boundaries.
+    splitTail_ = eligible && commonConfig_.tokenNum > GMM1_TILE_M;
+#endif
+#endif
 #if ACLSHMEM_UDMA_SUPPORTED
     if constexpr (g_coreType == AIV) {
 #if !defined(EP64_NO_UDMA)
@@ -979,7 +1024,11 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::Process
 #endif
 #if defined(EP64_PROBE)
     if constexpr (g_coreType == AIV) {
-        if (GetSubBlockIdx() == 1U) timer_.FlashProbe(0, this->peerExport_ ? 2 : 1);
+        if (GetSubBlockIdx() == 1U) {
+            timer_.FlashProbe(0, this->peerExport_ ? 2 : 1);
+            timer_.FlashProbe(7, mGroupsPerWave_);
+            timer_.FlashProbe(8, UsePackedDispatchRoute(params_));
+        }
     }
 #endif
 #if defined(EP64_FIRST_EXPERT)
@@ -1040,7 +1089,15 @@ __aicore__ inline void MegaMoeA8W4Wave<TemplateMegaMoeA8W4WaveTypeFunc>::RunNext
     }
     const uint32_t expertTokenCount = static_cast<uint32_t>(Get<M_VALUE>(gmm1ExpertContext.problemShape));
     const ExpertSlice slice =
-        TakeNextExpertSliceInWave<GMM1_TILE_M>(expertTokenCount, mGroupsPerWave_, usedMGroups, wave.end);
+        TakeNextExpertSliceInWave<GMM1_TILE_M>(expertTokenCount, mGroupsPerWave_, usedMGroups, wave.end, splitTail_);
+#if defined(EP64_PROBE) && defined(EP64_TAIL_FIRST)
+    if constexpr (g_coreType == AIC) {
+        if (timer_.Enabled() && splitTail_ && slice.rowStartInExpert == 0U && expertTokenCount > GMM1_TILE_M &&
+            expertTokenCount % GMM1_TILE_M != 0U && expertTokenCount % GMM1_TILE_M <= 64U) {
+            timer_.FlashProbe(9, ++adjustedExperts_);
+        }
+    }
+#endif
     if (slice.rowCount != 0U) {
         wave.lastActiveExpert = slice.expertIdx;
         const uint32_t tilesPerMGroup =

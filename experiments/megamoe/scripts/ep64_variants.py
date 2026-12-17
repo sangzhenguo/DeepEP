@@ -40,6 +40,14 @@ VARIANTS = {
     "keep_max": "KEEP=5",
     "early_reduce": "EARLY_REDUCE",
     "first_expert": "FIRST_EXPERT",
+    "tag32": "ROUTE_TAG",
+    "wave2": "WAVE_GROUPS=2",
+    "wave3": "WAVE_GROUPS=3",
+    "wave2_tag": "WAVE_GROUPS=2 ROUTE_TAG",
+    "batch2": "BATCH_MIN=2",
+    "batch3": "BATCH_MIN=3",
+    "tail_control": "TAIL_FIRST=256",
+    "tail192": "TAIL_FIRST=192",
 }
 
 
@@ -74,7 +82,7 @@ def staged_sources(root, variant):
         else:
             flags = ["-DEP64_PROBE=1"]
             if option:
-                flags.append("-DEP64_" + option)
+                flags.extend("-DEP64_" + flag for flag in option.split())
             cmake = path / "CMakeLists.txt"
             code = cmake.read_text(encoding="utf-8")
             marker = "-DDEEPEP_MEGAMOE_S1_FUSED_UNPERMUTE=1"

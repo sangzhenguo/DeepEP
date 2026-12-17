@@ -578,7 +578,8 @@ __aicore__ inline ExpertTokenRange PlanNextExpertTokenRangeInWave(GM_ADDR expert
                                                                   const BlockWorkspaceContext& countWorkspace,
                                                                   uint32_t expertCount, uint32_t waveMGroupTarget,
                                                                   uint32_t& waveMGroupCount,
-                                                                  const ExpertTokenPosition& position)
+                                                                  const ExpertTokenPosition& position,
+                                                                  bool splitTail = false)
 {
     ExpertTokenPosition plannedPosition = position;
     while (plannedPosition.expertIdx < expertCount && waveMGroupCount < waveMGroupTarget) {
@@ -592,7 +593,8 @@ __aicore__ inline ExpertTokenRange PlanNextExpertTokenRangeInWave(GM_ADDR expert
         }
 
         ExpertTokenRange range{plannedPosition, plannedPosition};
-        AdvanceExpertTokenPositionInWave<TileM>(expertTokenCount, waveMGroupTarget, waveMGroupCount, plannedPosition);
+        AdvanceExpertTokenPositionInWave<TileM>(expertTokenCount, waveMGroupTarget, waveMGroupCount, plannedPosition,
+                                                splitTail);
         range.end = plannedPosition;
         return range;
     }

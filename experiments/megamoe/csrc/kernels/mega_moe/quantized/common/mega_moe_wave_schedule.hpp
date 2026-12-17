@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstdint>
+#include "ep64_pipeline.hpp"
 
 #if defined(__NPU_DEVICE__)
 #define MEGAMOE_WAVE_INLINE __aicore__ inline
@@ -53,12 +54,15 @@ MEGAMOE_WAVE_INLINE constexpr bool HasWaveCapacity(const ExpertTokenPosition& po
 // 一个 slice 不跨专家；尾片不足 TileM 也占一个 M-group，不与下一专家合并。
 template <uint32_t TileM>
 MEGAMOE_WAVE_INLINE uint32_t AdvanceExpertTokenPositionInWave(uint32_t expertTokenCount, uint32_t waveMGroupTarget,
-                                                              uint32_t& waveMGroupCount, ExpertTokenPosition& position)
+                                                              uint32_t& waveMGroupCount, ExpertTokenPosition& position,
+                                                              bool splitTail = false)
 {
     static_assert(TileM > 0U);
     const uint32_t remainingRows = expertTokenCount - position.tokenIndexInExpert;
     const uint32_t waveCapacity = (waveMGroupTarget - waveMGroupCount) * TileM;
-    const uint32_t rows = remainingRows < waveCapacity ? remainingRows : waveCapacity;
+    const uint32_t limit = remainingRows < waveCapacity ? remainingRows : waveCapacity;
+    const uint32_t rows = FlashPipeline::SliceRows<TileM>(expertTokenCount, position.tokenIndexInExpert,
+                                                         limit, splitTail);
     waveMGroupCount += rows / TileM + (rows % TileM != 0U);
     position.tokenIndexInExpert += rows;
     position.globalTokenIndex += rows;
@@ -72,11 +76,12 @@ MEGAMOE_WAVE_INLINE uint32_t AdvanceExpertTokenPositionInWave(uint32_t expertTok
 // 先保存当前 slice 的身份，再推进下一任务游标；专家尾片也独占一个 M-group。
 template <uint32_t TileM>
 MEGAMOE_WAVE_INLINE ExpertSlice TakeNextExpertSliceInWave(uint32_t expertTokenCount, uint32_t waveMGroupTarget,
-                                                          uint32_t& waveMGroupCount, ExpertTokenPosition& position)
+                                                          uint32_t& waveMGroupCount, ExpertTokenPosition& position,
+                                                          bool splitTail = false)
 {
     ExpertSlice slice{position.expertIdx, position.tokenIndexInExpert, 0U, position.globalTokenIndex};
     slice.rowCount =
-        AdvanceExpertTokenPositionInWave<TileM>(expertTokenCount, waveMGroupTarget, waveMGroupCount, position);
+        AdvanceExpertTokenPositionInWave<TileM>(expertTokenCount, waveMGroupTarget, waveMGroupCount, position, splitTail);
     return slice;
 }
 

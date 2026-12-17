@@ -390,7 +390,7 @@ __aicore__ inline void UpdateMoeExpertGmm1GlobalBuffer(
     int64_t expertOffset = expertContext.expertIdx;
     gmmAddrInfo.expertTokenCount = static_cast<uint32_t>(Get<M_VALUE>(expertContext.problemShape));
     int64_t globalTokenStartIndex = expertContext.globalTokenStartIndex + rowOffsetInExpert;
-    uint32_t expertMGroupOffset = rowOffsetInExpert / L1_TILE_M_256;
+    uint32_t expertMGroupOffset = FlashPipeline::GroupSlot<L1_TILE_M_256>(rowOffsetInExpert);
     int64_t scaleK = Ops::Base::CeilDiv(k, static_cast<int64_t>(MXFP_DIVISOR_SIZE)) * MXFP_MULTI_BASE_SIZE;
 
     if constexpr (EnableA8W4) {

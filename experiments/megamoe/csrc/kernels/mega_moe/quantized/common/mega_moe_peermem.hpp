@@ -125,7 +125,7 @@ HOST_DEVICE bool UseDecodeRailRouting(const MegaMoeOptimizedTilingData* t)
 
 // Dense rows for exactly the two-destination AIV1 path. No change
 // to window sizes. All sources use the same fixed-width launch shape.
-__aicore__ inline bool FlashDenseCounts(const MegaMoeOptimizedTilingData* t)
+HOST_DEVICE bool FlashDenseCounts(const MegaMoeOptimizedTilingData* t)
 {
 #if defined(EP64_NO_DENSE)
     return false;
@@ -137,7 +137,7 @@ __aicore__ inline bool FlashDenseCounts(const MegaMoeOptimizedTilingData* t)
            !UsesCountEpochInputReady(true, t->bs);
 }
 
-__aicore__ inline bool FlashCompactPair(const MegaMoeOptimizedTilingData* t)
+HOST_DEVICE bool FlashCompactPair(const MegaMoeOptimizedTilingData* t)
 {
     return t->epWorldSize == 64U && t->aicNum == 32U && t->blockAivNum == 64U &&
         t->h == 5120U && t->hiddenDim == 4608U && t->topK == 6U && t->sharedExpertNum == 1U &&

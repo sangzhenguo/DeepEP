@@ -637,7 +637,7 @@ __aicore__ inline void UpdateMoeExpertGmm2GlobalBuffer(const GmmExecutionConfig&
     gmmAddrInfo.expertTokenCount = static_cast<uint32_t>(Get<M_VALUE>(expertContext.problemShape));
     uint64_t tokenHiddenDim = static_cast<uint64_t>(Get<K_VALUE>(expertContext.problemShape));
     uint64_t globalTokenStartIndex = static_cast<uint64_t>(expertContext.globalTokenStartIndex) + rowOffsetInExpert;
-    uint32_t expertMGroupOffset = rowOffsetInExpert / L1_TILE_M_256;
+    uint32_t expertMGroupOffset = FlashPipeline::GroupSlot<L1_TILE_M_256>(rowOffsetInExpert);
     uint64_t activationOutputWidth = gmm1OutputDim / ACTIVATION_N_HALF;
     uint64_t activationScaleWidth =
         Ops::Base::CeilDiv(activationOutputWidth, static_cast<uint64_t>(MXFP_DIVISOR_SIZE)) * MXFP_MULTI_BASE_SIZE;
@@ -720,13 +720,14 @@ constexpr uint32_t WAVE_GMM2_READY_SUM_UB_ADDR = WAVE_GMM2_READY_REDUCE_TMP_UB_A
 // 一个 AIV Combine 任务等待全部 AIC 完成指定专家。
 
 // 输入 expert 和专家内的 slice 起始行，返回该 slice 独占的 GM 就绪计数地址。
-// Wave 切片起点按 M256 对齐，尾片仅长度可不足256；按起点编号可以隔离跨 wave 通知。
+// Ordinary slices start on M256. Shifted final slices use the next logical slot.
 // 地址步长必须与 WorkspaceInfo 分配一致，每个槽独占 INT_CACHELINE 个 int32（64B）。
 __aicore__ inline __gm__ int32_t* GetTokenCombineReadyCounter(const Params& params, uint32_t expertIdx,
                                                               uint32_t rowStart)
 {
     uint64_t slotsPerExpert = GetMGroupCountForRows(params.tilingData->maxOutputSize, L1_TILE_M_256);
-    uint64_t slot = static_cast<uint64_t>(expertIdx) * slotsPerExpert + rowStart / L1_TILE_M_256;
+    uint64_t slot = static_cast<uint64_t>(expertIdx) * slotsPerExpert +
+                    FlashPipeline::GroupSlot<L1_TILE_M_256>(rowStart);
     return reinterpret_cast<__gm__ int32_t*>(params.workspaceInfo.gmm2ReadyPtr) + slot * INT_CACHELINE;
 }
 

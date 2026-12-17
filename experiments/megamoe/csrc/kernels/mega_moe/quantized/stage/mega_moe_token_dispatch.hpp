@@ -123,6 +123,11 @@ __aicore__ inline LocalTensor<ActivationType> GetDispatchCopyBuffer(const TokenD
 __aicore__ inline bool UsePackedDispatchRoute(const Params& params)
 {
     const auto* t = params.tilingData;
+#if defined(EP64_ROUTE_TAG)
+    // Give the default post-GMM2 weighting path the same compact return address.
+    // Never change the weighting point, token payload or the eight-word record stride.
+    if (t->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4 && FlashPipeline::Matches(*t)) return true;
+#endif
     return t->topkWeightsPrefetch != 0U && t->topK == 6U && t->epWorldSize == 64U &&
         t->h == 5120U && t->hiddenDim == 4608U && t->sharedExpertNum == 1U &&
         t->groupedMatmulMode == GROUPED_MATMUL_MODE_A8W4 && t->variableTokenCounts == 0U &&
@@ -162,7 +167,7 @@ __aicore__ inline void FetchDispatchTokenAndMetaInfo(const TokenDispatchConfig& 
         // The per-token TopK index is already a flat destination row (token*6+slot).
         // Rank uses 6 bits. Rows 0..6143 fit in the low 16 bits.
         WriteGmByPassDCache(route + RANK_ID, static_cast<int32_t>(
-            0x80000000U | (static_cast<uint32_t>(remoteRankIdx) << 16U) | static_cast<uint32_t>(topkIndex)));
+            FlashPipeline::RouteTag(static_cast<uint32_t>(remoteRankIdx), static_cast<uint32_t>(topkIndex))));
     } else {
         WriteGmByPassDCache(route + RANK_ID, remoteRankIdx);
         WriteGmByPassDCache(route + TOKEN_ID, tokenIndex);

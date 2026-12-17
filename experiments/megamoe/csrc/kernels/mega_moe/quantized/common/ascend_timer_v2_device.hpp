@@ -67,7 +67,7 @@ public:
     __aicore__ inline void FlashProbe(int index, int64_t value) const
     {
         static_assert(OptimizedAscendTimer::N_TIMING_COUNTER_PER_CORE_ALIGN >=
-                      OptimizedAscendTimer::N_TIMING_COUNTER_PER_CORE + 4);
+                      OptimizedAscendTimer::N_TIMING_COUNTER_PER_CORE + 10);
         if (Enabled()) WriteValue(countersBase_ + OptimizedAscendTimer::N_TIMING_COUNTER_PER_CORE + index, value);
     }
 #endif

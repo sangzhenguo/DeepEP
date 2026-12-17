@@ -169,17 +169,19 @@ def aligned_forward(call, torch, device_group, device):
     return invoke
 
 
-def measure_timer_pair(call, timer, torch, device_group, directory, *, warmups=10, rounds=30):
+def measure_timer_pair(call, timer, torch, device_group, directory, *, warmups=10, rounds=30, reference_off=False):
     """Return native kernel durations in off/on/on/off order, aligned on device."""
     import torch_npu
 
     if timer is None or warmups < 1 or rounds < 1:
         raise ValueError("paired profiling requires a timer and positive warmup/sample counts")
     profiler = torch_npu.profiler
-    phases = (False, True, True, False)
+    # Original DeepGEMM lacks an internal timer argument. Keep all four phases,
+    # but collect the same first and last windows from both implementations.
+    phases = (False, False, False, False) if reference_off else (False, True, True, False)
     aligned_call = aligned_forward(call, torch, device_group, timer.device)
     # Prime JIT, HCCL and both template paths outside the profiler.
-    for enabled in (False, True):
+    for enabled in (False, not reference_off):
         aligned_call(timer if enabled else None)
     torch.npu.synchronize()
     with profiler.profile(

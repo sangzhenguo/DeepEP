@@ -24,6 +24,9 @@ SUITES = {
     "transport": "full,no_udma,no_batch,early_quiet,no_dense,no_first_tile",
     "shared": "full,serial_route,aiv_writeback,no_reuse,no_native_b,no_defer_store,no_flag_group",
     "new": "full,early_reduce,first_expert,cast4,cast8",
+    "pipeline": "full,tag32,wave2,wave3,wave2_tag",
+    "tails": "full,tail_control,tail192",
+    "submit": "full,no_batch,early_quiet,batch2,batch3",
     "all": ",".join(VARIANTS),
 }
 
@@ -61,6 +64,7 @@ def timings(samples):
         p50_us=p50,
         p95_us=p95,
         p99_us=p99,
+        off_drift_us=statistics.median(phases[3]) - statistics.median(phases[0]),
         timer1_p50_us=on,
         timer_cost_pct=100 * (on / p50 - 1),
         first_off_15th_us=sorted(phases[0])[14],
@@ -104,6 +108,14 @@ def read_case(run, bs):
         wheel_sha256=artifact["wheel_sha256"],
         run=run.name,
     )
+    if "remote_rows" in probe[0]:
+        for field in ("remote_rows", "batched_rows", "submissions", "tail_experts"):
+            row[field] = sum(p[field] for p in probe)
+        for field in ("wave_groups", "packed_route"):
+            values = {p[field] for p in probe}
+            if len(values) != 1:
+                raise ValueError(f"Different {field} policies in {case}")
+            row[field] = values.pop()
     if launch["mode"] == "accuracy":
         reports = sorted(load(case / "accuracy.json"), key=lambda x: x["rank"])
         if [r["rank"] for r in reports] != list(range(64)) or not all(

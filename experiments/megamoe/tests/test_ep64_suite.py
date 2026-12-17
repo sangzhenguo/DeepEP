@@ -167,5 +167,6 @@ def test_variant_definitions_have_consumers():
     headers = "\n".join(p.read_text(encoding="utf-8") for p in kernels.rglob("*.hpp"))
     for option in variants.VARIANTS.values():
         if option:
-            assert "EP64_" + option.split("=")[0] in headers
+            for flag in option.split():
+                assert "EP64_" + flag.split("=")[0] in headers
     assert set(ep64.SUITES["all"].split(",")) == set(variants.VARIANTS)
